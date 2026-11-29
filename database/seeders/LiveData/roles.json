@@ -1,0 +1,52 @@
+[
+    {
+        "id": 1,
+        "name": "superadmin",
+        "guard_name": "web",
+        "label": "Super Admin",
+        "description": "Super Admin has full access to all features",
+        "created_by": null,
+        "created_at": "2026-11-10 10:08:39",
+        "updated_at": "2026-11-10 10:08:39"
+    },
+    {
+        "id": 2,
+        "name": "company",
+        "guard_name": "web",
+        "label": "Company",
+        "description": "Company has access to manage business",
+        "created_by": null,
+        "created_at": "2026-11-10 10:08:40",
+        "updated_at": "2026-11-10 10:08:40"
+    },
+    {
+        "id": 3,
+        "name": "employee",
+        "guard_name": "web",
+        "label": "Employee",
+        "description": "Employee Role",
+        "created_by": 2,
+        "created_at": "2026-11-10 10:08:47",
+        "updated_at": "2026-11-10 10:08:47"
+    },
+    {
+        "id": 4,
+        "name": "manager",
+        "guard_name": "web",
+        "label": "Manager",
+        "description": "Manager Role",
+        "created_by": 2,
+        "created_at": "2026-11-10 10:08:47",
+        "updated_at": "2026-11-10 10:08:47"
+    },
+    {
+        "id": 5,
+        "name": "hr",
+        "guard_name": "web",
+        "label": "HR",
+        "description": "HR Role",
+        "created_by": 2,
+        "created_at": "2026-11-10 10:08:47",
+        "updated_at": "2026-11-10 10:08:47"
+    }
+]

@@ -1,0 +1,290 @@
+[
+    {
+        "id": 1,
+        "parent_id": 1,
+        "lang": "en",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 2,
+        "parent_id": 1,
+        "lang": "es",
+        "subject": "Confirmación de Cita",
+        "content": "<p>Estimado/a {appointment_name},</p><p>Su cita ha sido creada exitosamente.</p><p><strong>Detalles:</strong></p><ul><li>Email: {appointment_email}</li><li>Teléfono: {appointment_phone}</li><li>Fecha: {appointment_date}</li><li>Hora: {appointment_time}</li></ul><p>Gracias por elegir {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 3,
+        "parent_id": 1,
+        "lang": "ar",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 4,
+        "parent_id": 1,
+        "lang": "da",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 5,
+        "parent_id": 1,
+        "lang": "de",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 6,
+        "parent_id": 1,
+        "lang": "fr",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 7,
+        "parent_id": 1,
+        "lang": "he",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 8,
+        "parent_id": 1,
+        "lang": "it",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 9,
+        "parent_id": 1,
+        "lang": "ja",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 10,
+        "parent_id": 1,
+        "lang": "nl",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 11,
+        "parent_id": 1,
+        "lang": "pl",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 12,
+        "parent_id": 1,
+        "lang": "pt",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 13,
+        "parent_id": 1,
+        "lang": "pt-BR",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 14,
+        "parent_id": 1,
+        "lang": "ru",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 15,
+        "parent_id": 1,
+        "lang": "tr",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 16,
+        "parent_id": 1,
+        "lang": "zh",
+        "subject": "Appointment Confirmation",
+        "content": "<p>Dear {appointment_name},</p><p>Your appointment has been successfully created.</p><p><strong>Details:</strong></p><ul><li>Email: {appointment_email}</li><li>Phone: {appointment_phone}</li><li>Date: {appointment_date}</li><li>Time: {appointment_time}</li></ul><p>Thank you for choosing {app_name}.</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 17,
+        "parent_id": 2,
+        "lang": "en",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 18,
+        "parent_id": 2,
+        "lang": "es",
+        "subject": "Bienvenido a nuestra plataforma - {user_name}",
+        "content": "<p>Hola {user_name},</p><p>Su cuenta ha sido creada exitosamente.</p><p><strong>Detalles de acceso:</strong></p><ul><li>Sitio web: {app_url}</li><li>Email: {user_email}</li><li>Contraseña: {user_password}</li><li>Tipo de cuenta: {user_type}</li></ul><p>Por favor mantenga esta información segura.</p><p>Saludos cordiales,<br>Equipo de Soporte</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 19,
+        "parent_id": 2,
+        "lang": "ar",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 20,
+        "parent_id": 2,
+        "lang": "da",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 21,
+        "parent_id": 2,
+        "lang": "de",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 22,
+        "parent_id": 2,
+        "lang": "fr",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 23,
+        "parent_id": 2,
+        "lang": "he",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 24,
+        "parent_id": 2,
+        "lang": "it",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 25,
+        "parent_id": 2,
+        "lang": "ja",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 26,
+        "parent_id": 2,
+        "lang": "nl",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 27,
+        "parent_id": 2,
+        "lang": "pl",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 28,
+        "parent_id": 2,
+        "lang": "pt",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 29,
+        "parent_id": 2,
+        "lang": "pt-BR",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 30,
+        "parent_id": 2,
+        "lang": "ru",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 31,
+        "parent_id": 2,
+        "lang": "tr",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    },
+    {
+        "id": 32,
+        "parent_id": 2,
+        "lang": "zh",
+        "subject": "Welcome to our platform - {user_name}",
+        "content": "<p>Hello {user_name},</p><p>Your account has been successfully created.</p><p><strong>Login Details:</strong></p><ul><li>Website: {app_url}</li><li>Email: {user_email}</li><li>Password: {user_password}</li><li>Account Type: {user_type}</li></ul><p>Please keep this information secure.</p><p>Best regards,<br>Support Team</p>",
+        "created_at": "2026-11-10 10:08:48",
+        "updated_at": "2026-11-10 10:08:48"
+    }
+]

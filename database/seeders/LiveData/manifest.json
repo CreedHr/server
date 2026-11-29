@@ -1,0 +1,76 @@
+{
+    "exported_at": "2026-11-29T13:09:58+00:00",
+    "source": "pgsql",
+    "tables": [
+        {
+            "table": "plans",
+            "rows": 3,
+            "key": "id"
+        },
+        {
+            "table": "users",
+            "rows": 5,
+            "key": "id"
+        },
+        {
+            "table": "currencies",
+            "rows": 109,
+            "key": "id"
+        },
+        {
+            "table": "email_templates",
+            "rows": 2,
+            "key": "id"
+        },
+        {
+            "table": "email_template_langs",
+            "rows": 32,
+            "key": "id"
+        },
+        {
+            "table": "landing_page_custom_pages",
+            "rows": 6,
+            "key": "id"
+        },
+        {
+            "table": "landing_page_settings",
+            "rows": 1,
+            "key": "id"
+        },
+        {
+            "table": "permissions",
+            "rows": 684,
+            "key": "id"
+        },
+        {
+            "table": "roles",
+            "rows": 5,
+            "key": "id"
+        },
+        {
+            "table": "model_has_roles",
+            "rows": 5,
+            "key": null
+        },
+        {
+            "table": "referral_settings",
+            "rows": 1,
+            "key": "id"
+        },
+        {
+            "table": "role_has_permissions",
+            "rows": 2463,
+            "key": null
+        },
+        {
+            "table": "settings",
+            "rows": 76,
+            "key": "id"
+        },
+        {
+            "table": "user_email_templates",
+            "rows": 2,
+            "key": "id"
+        }
+    ]
+}

@@ -1,0 +1,610 @@
+[
+    {
+        "id": 1,
+        "user_id": 1,
+        "key": "defaultLanguage",
+        "value": "en",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 2,
+        "user_id": 1,
+        "key": "dateFormat",
+        "value": "Y-m-d",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 3,
+        "user_id": 1,
+        "key": "timeFormat",
+        "value": "H:i",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 4,
+        "user_id": 1,
+        "key": "calendarStartDay",
+        "value": "sunday",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 5,
+        "user_id": 1,
+        "key": "defaultTimezone",
+        "value": "UTC",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 6,
+        "user_id": 1,
+        "key": "emailVerification",
+        "value": "0",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 7,
+        "user_id": 1,
+        "key": "landingPageEnabled",
+        "value": "1",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 8,
+        "user_id": 1,
+        "key": "storage_type",
+        "value": "local",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 9,
+        "user_id": 1,
+        "key": "storage_file_types",
+        "value": "jpg,png,webp,gif,pdf,doc,docx,txt,csv",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 10,
+        "user_id": 1,
+        "key": "storage_max_upload_size",
+        "value": "2048",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 11,
+        "user_id": 1,
+        "key": "aws_access_key_id",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 12,
+        "user_id": 1,
+        "key": "aws_secret_access_key",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 13,
+        "user_id": 1,
+        "key": "aws_default_region",
+        "value": "us-east-1",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 14,
+        "user_id": 1,
+        "key": "aws_bucket",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 15,
+        "user_id": 1,
+        "key": "aws_url",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 16,
+        "user_id": 1,
+        "key": "aws_endpoint",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 17,
+        "user_id": 1,
+        "key": "wasabi_access_key",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 18,
+        "user_id": 1,
+        "key": "wasabi_secret_key",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 19,
+        "user_id": 1,
+        "key": "wasabi_region",
+        "value": "us-east-1",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 20,
+        "user_id": 1,
+        "key": "wasabi_bucket",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 21,
+        "user_id": 1,
+        "key": "wasabi_url",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 22,
+        "user_id": 1,
+        "key": "wasabi_root",
+        "value": "",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 23,
+        "user_id": 1,
+        "key": "decimalFormat",
+        "value": "2",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 24,
+        "user_id": 1,
+        "key": "defaultCurrency",
+        "value": "USD",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 25,
+        "user_id": 1,
+        "key": "decimalSeparator",
+        "value": ".",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 26,
+        "user_id": 1,
+        "key": "thousandsSeparator",
+        "value": ",",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 27,
+        "user_id": 1,
+        "key": "floatNumber",
+        "value": "1",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 28,
+        "user_id": 1,
+        "key": "currencySymbolSpace",
+        "value": "0",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 29,
+        "user_id": 1,
+        "key": "currencySymbolPosition",
+        "value": "before",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 30,
+        "user_id": 1,
+        "key": "logoDark",
+        "value": "logo/logo-dark.png",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 31,
+        "user_id": 1,
+        "key": "logoLight",
+        "value": "logo/logo-light.png",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 32,
+        "user_id": 1,
+        "key": "favicon",
+        "value": "logo/favicon.ico",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 33,
+        "user_id": 1,
+        "key": "titleText",
+        "value": "CareerCreedHRMS",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 34,
+        "user_id": 1,
+        "key": "footerText",
+        "value": "© 2026 CareerCreedHRMS. All rights reserved.",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 35,
+        "user_id": 1,
+        "key": "themeColor",
+        "value": "yellow",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 36,
+        "user_id": 1,
+        "key": "customColor",
+        "value": "#eab308",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 37,
+        "user_id": 1,
+        "key": "sidebarVariant",
+        "value": "inset",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 38,
+        "user_id": 1,
+        "key": "sidebarStyle",
+        "value": "plain",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 39,
+        "user_id": 1,
+        "key": "layoutDirection",
+        "value": "left",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 40,
+        "user_id": 1,
+        "key": "themeMode",
+        "value": "light",
+        "created_at": "2026-11-10 10:08:42",
+        "updated_at": "2026-11-10 10:08:42"
+    },
+    {
+        "id": 41,
+        "user_id": 2,
+        "key": "calendarStartDay",
+        "value": "sunday",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 42,
+        "user_id": 2,
+        "key": "dateFormat",
+        "value": "Y-m-d",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 43,
+        "user_id": 2,
+        "key": "defaultLanguage",
+        "value": "en",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 44,
+        "user_id": 2,
+        "key": "defaultTimezone",
+        "value": "UTC",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 45,
+        "user_id": 2,
+        "key": "emailVerification",
+        "value": "0",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 46,
+        "user_id": 2,
+        "key": "landingPageEnabled",
+        "value": "1",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 47,
+        "user_id": 2,
+        "key": "timeFormat",
+        "value": "H:i",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 48,
+        "user_id": 2,
+        "key": "logoDark",
+        "value": "logo/logo-dark.png",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 49,
+        "user_id": 2,
+        "key": "logoLight",
+        "value": "logo/logo-light.png",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 50,
+        "user_id": 2,
+        "key": "favicon",
+        "value": "logo/favicon.ico",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 51,
+        "user_id": 2,
+        "key": "titleText",
+        "value": "CareerCreedHRMS",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 52,
+        "user_id": 2,
+        "key": "footerText",
+        "value": "© 2026 CareerCreedHRMS. All rights reserved.",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 53,
+        "user_id": 2,
+        "key": "themeColor",
+        "value": "yellow",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 54,
+        "user_id": 2,
+        "key": "customColor",
+        "value": "#eab308",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 55,
+        "user_id": 2,
+        "key": "sidebarVariant",
+        "value": "inset",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 56,
+        "user_id": 2,
+        "key": "sidebarStyle",
+        "value": "plain",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 57,
+        "user_id": 2,
+        "key": "layoutDirection",
+        "value": "left",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 58,
+        "user_id": 2,
+        "key": "themeMode",
+        "value": "light",
+        "created_at": "2026-11-10 10:08:43",
+        "updated_at": "2026-11-10 10:08:43"
+    },
+    {
+        "id": 289,
+        "user_id": 45,
+        "key": "emailVerification",
+        "value": "0",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 290,
+        "user_id": 45,
+        "key": "landingPageEnabled",
+        "value": "1",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 291,
+        "user_id": 45,
+        "key": "defaultLanguage",
+        "value": "en",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 292,
+        "user_id": 45,
+        "key": "dateFormat",
+        "value": "Y-m-d",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 293,
+        "user_id": 45,
+        "key": "timeFormat",
+        "value": "H:i",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 294,
+        "user_id": 45,
+        "key": "calendarStartDay",
+        "value": "sunday",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 295,
+        "user_id": 45,
+        "key": "defaultTimezone",
+        "value": "UTC",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 296,
+        "user_id": 45,
+        "key": "logoDark",
+        "value": "logo/logo-dark.png",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 297,
+        "user_id": 45,
+        "key": "logoLight",
+        "value": "logo/logo-light.png",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 298,
+        "user_id": 45,
+        "key": "favicon",
+        "value": "logo/favicon.ico",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 299,
+        "user_id": 45,
+        "key": "titleText",
+        "value": "CareerCreedHRMS",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 300,
+        "user_id": 45,
+        "key": "footerText",
+        "value": "© 2026 CareerCreedHRMS. All rights reserved.",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 301,
+        "user_id": 45,
+        "key": "themeColor",
+        "value": "yellow",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 302,
+        "user_id": 45,
+        "key": "customColor",
+        "value": "#eab308",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 303,
+        "user_id": 45,
+        "key": "sidebarVariant",
+        "value": "inset",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 304,
+        "user_id": 45,
+        "key": "sidebarStyle",
+        "value": "plain",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 305,
+        "user_id": 45,
+        "key": "layoutDirection",
+        "value": "left",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    },
+    {
+        "id": 306,
+        "user_id": 45,
+        "key": "themeMode",
+        "value": "light",
+        "created_at": "2026-11-15 13:51:34",
+        "updated_at": "2026-11-15 13:51:34"
+    }
+]
