@@ -1,0 +1,124 @@
+<?php
+
+namespace App\Api;
+
+/**
+ * SPA module key → the spatie permission names of the old HRMS (`permissions` table,
+ * seeded by Database\Seeders\RoleSeeder / DefaultCompanyUserSeeder).
+ *
+ * Used for the `staff` tier (HR, Manager and any custom company role): every action is
+ * checked against the role's real permissions instead of "full company access".
+ *   read   – any of view-x / manage-x / manage-any-x / manage-own-x
+ *   create – create-x,  update – edit-x,  delete – delete-x
+ *   any    – manage-any-x → company-wide rows;  own – manage-own-x → only rows they created / own
+ * Default slug = table name with '_' → '-' (leave_applications → leave-applications).
+ */
+class PermissionMap
+{
+    /** Modules whose permission slug differs from the table name. */
+    private const SLUGS = [
+        'wfh' => 'wfh-applications',
+        'assetDepreciation' => 'assets',
+        'trainingAssessments' => 'employee-trainings',
+        'staff' => 'users',
+        'payroll' => 'payslips',
+        'subscriptionPlans' => 'plans',
+        'companies' => 'companies',
+        'travel' => 'trips',
+    ];
+
+    /** Fully custom permission sets. */
+    private static function custom(string $key): ?array
+    {
+        $recruitment = [
+            'read' => ['recruitment.view', 'access-recruitment-module'],
+            'create' => ['recruitment.create'], 'update' => ['recruitment.edit'], 'delete' => ['recruitment.delete'],
+            'any' => null, 'own' => null,
+        ];
+
+        return match ($key) {
+            'applications', 'pipelines', 'campusDrives', 'colleges', 'vendors' => $recruitment,
+            'expenses' => ['read' => ['view-trips', 'manage-trip-expenses', 'manage-any-trips', 'manage-own-trips'],
+                'create' => ['manage-trip-expenses'], 'update' => ['manage-trip-expenses'], 'delete' => ['manage-trip-expenses'],
+                'any' => 'manage-any-trips', 'own' => 'manage-own-trips'],
+            'assetMaintenance' => ['read' => ['manage-asset-maintenance', 'view-assets'],
+                'create' => ['manage-asset-maintenance'], 'update' => ['manage-asset-maintenance'], 'delete' => ['manage-asset-maintenance'],
+                'any' => 'manage-any-assets', 'own' => 'manage-own-assets'],
+            'webhooks' => ['read' => ['manage-webhook-settings'], 'create' => ['manage-webhook-settings'],
+                'update' => ['manage-webhook-settings'], 'delete' => ['manage-webhook-settings'], 'any' => null, 'own' => null],
+            'customPages' => ['read' => ['view-landing-page', 'manage-landing-page'], 'create' => ['edit-landing-page'],
+                'update' => ['edit-landing-page'], 'delete' => ['edit-landing-page'], 'any' => null, 'own' => null],
+            'referral' => ['read' => ['manage-referral', 'manage-users-referral'], 'create' => [], 'update' => [], 'delete' => [], 'any' => null, 'own' => null],
+            'payoutRequests' => ['read' => ['manage-payout-referral', 'manage-referral'], 'create' => ['manage-payout-referral'],
+                'update' => [], 'delete' => [], 'any' => null, 'own' => null],
+            'planRequests' => ['read' => ['view-plan-requests', 'manage-plan-requests'], 'create' => ['create-plan-requests', 'request-plans'],
+                'update' => ['edit-plan-requests'], 'delete' => ['delete-plan-requests'], 'any' => null, 'own' => null],
+            // the old app has no edit/delete-payslips: editing = sending; deleting is owner-only
+            'payroll' => ['read' => ['view-payslips', 'manage-payslips', 'manage-any-payslips', 'manage-own-payslips', 'download-payslips'],
+                'create' => ['create-payslips'], 'update' => ['send-payslips'], 'delete' => [],
+                'any' => 'manage-any-payslips', 'own' => 'manage-own-payslips'],
+            'emailTemplates' => ['read' => [], 'create' => [], 'update' => [], 'delete' => [], 'any' => null, 'own' => null],
+            default => null,
+        };
+    }
+
+    /** @return array{read:string[],create:string[],update:string[],delete:string[],any:?string,own:?string} */
+    public static function for(string $key, string $table): array
+    {
+        if ($custom = self::custom($key)) {
+            return $custom;
+        }
+        $slug = self::SLUGS[$key] ?? str_replace('_', '-', $table);
+
+        return [
+            'read' => ["view-{$slug}", "manage-{$slug}", "manage-any-{$slug}", "manage-own-{$slug}"],
+            'create' => ["create-{$slug}"],
+            'update' => ["edit-{$slug}"],
+            'delete' => ["delete-{$slug}"],
+            'any' => "manage-any-{$slug}",
+            'own' => "manage-own-{$slug}",
+        ];
+    }
+
+    /**
+     * Employee tier: same map, except where two modules share one permission and the
+     * employee would otherwise get a back-office screen with a self-service permission
+     * (view-assets also unlocks maintenance/depreciation for staff).
+     */
+    public static function forEmployee(string $key, string $table): array
+    {
+        $p = self::for($key, $table);
+
+        return match ($key) {
+            'assetMaintenance' => ['read' => ['manage-asset-maintenance']] + $p,
+            'assetDepreciation' => ['read' => ['manage-any-assets'], 'create' => [], 'update' => [], 'delete' => []] + $p,
+            default => $p,
+        };
+    }
+
+    /** Modules an employee can never get, whatever the Employee role holds (accounts, secrets). */
+    public const EMPLOYEE_NEVER = ['users', 'staff', 'webhooks'];
+
+    /** Extra permission names that unlock the SPA's bespoke pages for the staff tier. */
+    public const PAGES = [
+        'roles' => ['manage-roles', 'view-roles'],
+        'plans' => ['view-plans', 'manage-plans'],
+        'settings' => ['manage-settings', 'manage-system-settings', 'manage-brand-settings', 'manage-currency-settings', 'manage-email-settings'],
+        'mediaLibrary' => ['manage-media', 'view-media', 'manage-any-media', 'manage-own-media'],
+        'calendar' => ['manage-calendar', 'view-calendar'],
+    ];
+
+    /** Bespoke pages the employee tier can be given through the Employee role. */
+    public const EMPLOYEE_PAGES = ['calendar', 'mediaLibrary'];
+
+    /** Clock in / clock out (dashboard card) for the employee tier. */
+    public const CLOCK = 'clock-in-out';
+
+    /** Settings group → permission that unlocks it (old SettingsController). */
+    public const SETTINGS = [
+        'system' => 'manage-system-settings',
+        'brand' => 'manage-brand-settings',
+        'currency' => 'manage-currency-settings',
+        'email' => 'manage-email-settings',
+    ];
+}

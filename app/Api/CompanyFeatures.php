@@ -1,0 +1,840 @@
+<?php
+
+namespace App\Api;
+
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\ValidationException;
+use Spatie\Permission\Models\Role;
+
+/**
+ * Company-side features of the old HRMS layered onto the module definitions
+ * (ModuleRegistry::build() → CompanyFeatures::apply()).
+ *
+ * Adds server-driven forms, `statusLocked` (status only changes through approval actions)
+ * and row actions that reuse the old business logic in the models:
+ * leave / WFH / regularization / time-entry approvals, transfers & promotions applied to
+ * the employee, complaint assign/resolve, asset assign/return/maintenance, leave balance
+ * adjustment, contract renewal approve/process, job posting publish, document
+ * acknowledgement, payroll processing + payslip generation/download, user & employee
+ * password/login management, company roles on users, plan user/employee limits.
+ */
+class CompanyFeatures
+{
+    // ------------------------------------------------------------------ helpers
+
+    /** Old UserController/EmployeeController plan limits (max_users / max_employees; 0 = unlimited). */
+    public static function assertPlanLimit(ModuleEngine $e, string $what): void
+    {
+        if (! isSaas() || $e->ctx->companyId === null) {
+            return;
+        }
+        $plan = DB::table('users as c')->join('plans as p', 'p.id', '=', 'c.plan_id')->where('c.id', $e->ctx->companyId)
+            ->first(['p.name', 'p.max_users', 'p.max_employees']);
+        if (! $plan) {
+            return;
+        }
+        if ($what === 'users') {
+            $limit = (int) $plan->max_users;
+            $count = Billing::seatCount($e->ctx->companyId); // QA M1-B9: same count as the plan page and admin grid
+        } else {
+            $limit = (int) $plan->max_employees;
+            $count = DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)->count();
+        }
+        if ($limit > 0 && $count >= $limit) {
+            throw ValidationException::withMessages(['_' => "Your {$plan->name} plan allows {$limit} {$what}. Upgrade the plan to add more."]);
+        }
+    }
+
+    /** Roles a company can assign: its own roles, else the shared default employee/hr/manager roles. */
+    public static function companyRoles(ModuleEngine $e): \Illuminate\Support\Collection
+    {
+        $q = Role::query()->whereNotIn('name', ['superadmin', 'company']);
+        if (! $e->ctx->isSuperAdmin()) {
+            // QA M2-B1 / M3-B2: the company's own roles (incl. its HR/Manager/Employee copies)
+            self::ensureDefaultRoles($e->ctx->companyId);
+            $q->whereIn('created_by', $e->ctx->companyUserIds);
+        }
+
+        return $q->orderBy('label')->get();
+    }
+
+    /** Is this the (template or per-company) Employee role? Its users keep users.type = 'employee'. */
+    public static function isEmployeeRole(Role|string $role): bool
+    {
+        $name = $role instanceof Role ? $role->name : $role;
+
+        return $name === 'employee' || (bool) preg_match('/^c\d+-employee$/', $name);
+    }
+
+    /** users.type for someone given this role (employee copies → 'employee', the tier). */
+    public static function typeForRole(Role $role): string
+    {
+        return self::isEmployeeRole($role) ? 'employee' : $role->name;
+    }
+
+    /** The company's own Employee role (created on first use), else the template. */
+    public static function employeeRole(?int $companyId): ?Role
+    {
+        self::ensureDefaultRoles($companyId);
+        if ($companyId) {
+            $companyUsers = DB::table('users')->where('id', $companyId)->orWhere('created_by', $companyId)->pluck('id')->all();
+            $own = Role::whereIn('created_by', $companyUsers)
+                ->where(fn ($w) => $w->where('name', 'employee')->orWhere('name', "c{$companyId}-employee"))->first();
+            if ($own) {
+                return $own;
+            }
+        }
+
+        return Role::where('name', 'employee')->first();
+    }
+
+    /**
+     * QA M2-B1: every company gets its own editable HR, Manager and (since 2026-11-24) Employee
+     * roles, copied from the seeded templates (roles `hr` / `manager` / `employee`, owned by
+     * company 2) with an internal name `c{companyId}-hr`. The Employee role now decides what the
+     * employee tier can see and do; its users keep users.type = 'employee'. Existing employees
+     * still on the shared template role are moved to the company copy.
+     */
+    public static function ensureDefaultRoles(?int $companyId): void
+    {
+        if (! $companyId) {
+            return;
+        }
+        $companyUsers = DB::table('users')->where('id', $companyId)->orWhere('created_by', $companyId)->pluck('id')->all();
+        foreach (['hr' => 'HR', 'manager' => 'Manager', 'employee' => 'Employee'] as $template => $label) {
+            $has = Role::whereIn('created_by', $companyUsers)
+                ->where(fn ($w) => $w->where('name', $template)->orWhere('name', "c{$companyId}-{$template}")->orWhereRaw('lower(label) = ?', [strtolower($label)]))
+                ->exists();
+            if ($has) {
+                continue;
+            }
+            $source = Role::where('name', $template)->first();
+            $role = new Role();
+            $role->name = "c{$companyId}-{$template}";
+            $role->label = $label;
+            $role->description = $source->description ?? null;
+            $role->guard_name = 'web';
+            $role->created_by = $companyId;
+            $role->save();
+            if ($source) {
+                $role->syncPermissions($source->permissions->pluck('name')->all());
+            }
+            if ($template === 'employee' && $source) {
+                // this company's employees move from the shared template to their own copy
+                DB::table('model_has_roles')->where('role_id', $source->id)->where('model_type', 'like', '%User')
+                    ->whereIn('model_id', $companyUsers)->update(['role_id' => $role->id]);
+            }
+        }
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+    }
+
+    private static function resolveRole(ModuleEngine $e, string $label): Role
+    {
+        $role = self::companyRoles($e)->first(fn ($r) => F::normalize((string) ($r->label ?: $r->name)) === F::normalize($label) || F::normalize($r->name) === F::normalize($label));
+        if (! $role) {
+            throw ValidationException::withMessages(['role' => "Role '{$label}' does not exist. Create it under Roles & Permissions."]);
+        }
+
+        return $role;
+    }
+
+    /** Staff may only give out roles whose permissions they hold themselves (no privilege escalation). */
+    public static function assertCanGrant(ModuleEngine $e, Role $role): void
+    {
+        if (! $e->ctx->isStaff()) {
+            return;
+        }
+        $missing = $role->permissions->pluck('name')->reject(fn ($p) => $e->ctx->can($p));
+        if ($missing->isNotEmpty()) {
+            throw ValidationException::withMessages(['role' => "You can't assign the role '" . ($role->label ?: $role->name) . "': it has permissions you don't have (e.g. {$missing->first()})."]);
+        }
+    }
+
+    /** Option labels of a tenant-scoped table (for server form selects / suggestions). */
+    private static function labels(string $table, string $label = 'name'): \Closure
+    {
+        return function (ModuleEngine $e) use ($table, $label) {
+            $q = DB::table("{$table} as r");
+            $e->applyTenantScope($q, $table, 'r');
+            if (SchemaCache::hasColumn($table, 'deleted_at')) {
+                $q->whereNull('r.deleted_at');
+            }
+
+            return $q->orderBy("r.{$label}")->limit(500)->pluck("r.{$label}")->filter()->unique()->values()->all();
+        };
+    }
+
+    private static function people(): \Closure
+    {
+        return function (ModuleEngine $e) {
+            $q = DB::table('users')->whereNotIn('type', ['superadmin', 'company']);
+            if (! $e->ctx->isSuperAdmin()) {
+                $q->whereIn('id', $e->ctx->companyUserIds);
+            }
+
+            return $q->orderBy('name')->limit(500)->pluck('name')->all();
+        };
+    }
+
+    private static function revokeTokens(int $userId): void
+    {
+        DB::table('personal_access_tokens')->where('tokenable_type', User::class)->where('tokenable_id', $userId)->delete();
+    }
+
+    /** Approve / Reject actions with manager comments, run through `$approve` / `$reject`. */
+    private static function approvalActions(\Closure $approve, \Closure $reject, string $pending = 'Pending', string $comments = 'Manager comments'): array
+    {
+        $visible = fn (array $row) => $row['status'] === $pending;
+
+        return [
+            'approve' => [
+                'label' => 'Approve', 'icon' => 'check', 'tone' => 'primary', 'admin' => true, 'visible' => $visible,
+                'fields' => [F::field('comments', $comments, 'textarea')],
+                'handle' => $approve,
+            ],
+            'reject' => [
+                'label' => 'Reject', 'icon' => 'x', 'tone' => 'danger', 'admin' => true, 'visible' => $visible,
+                'fields' => [F::field('comments', $comments, 'textarea')],
+                'handle' => $reject,
+            ],
+        ];
+    }
+
+    private static function decide(string $table, int $id, string $status, ?string $comments, string $commentColumn = 'manager_comments'): void
+    {
+        $row = ['status' => $status, 'updated_at' => now()];
+        if (SchemaCache::hasColumn($table, 'approved_by')) {
+            $row['approved_by'] = auth()->id();
+        }
+        if (SchemaCache::hasColumn($table, 'approved_at')) {
+            $row['approved_at'] = now();
+        }
+        if ($commentColumn && SchemaCache::hasColumn($table, $commentColumn)) {
+            $row[$commentColumn] = $comments;
+        }
+        DB::table($table)->where('id', $id)->update($row);
+    }
+
+    // ------------------------------------------------------------------ apply
+
+    public static function apply(array $defs): array
+    {
+        $statusSelect = fn (array $options, string $default) => F::field('status', 'Status', 'select', ['options' => $options, 'default' => $default]);
+
+        // ---------------------------------------------------------------- users & staff
+        $roleLabel = "coalesce((select coalesce(r.label, r.name) from model_has_roles m join roles r on r.id = m.role_id where m.model_id = t.id and m.model_type like '%User' limit 1), initcap(t.type))";
+        $defs['users']['fields']['role'] = F::expr($roleLabel);
+        $defs['staff']['fields']['role'] = F::expr($roleLabel);
+
+        $userForm = [
+            F::field('name', 'Name', 'text', ['required' => true]),
+            F::field('email', 'Email', 'email', ['required' => true]),
+            F::field('role', 'Role', 'select', ['required' => true, 'options' => fn (ModuleEngine $e) => self::companyRoles($e)->map(fn ($r) => $r->label ?: $r->name)->all()]),
+            F::field('password', 'Password', 'password', ['required' => 'create', 'mode' => 'create', 'help' => 'At least 8 characters. Use "Reset password" later to change it.']),
+            $statusSelect(['Active', 'Inactive'], 'Active'),
+        ];
+        $userCreate = function (array $input, ModuleEngine $e): int {
+            self::assertPlanLimit($e, 'users');
+            $email = trim((string) ($input['email'] ?? ''));
+            if (trim((string) ($input['name'] ?? '')) === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                throw ValidationException::withMessages(['email' => 'A name and a valid email are required.']);
+            }
+            if (DB::table('users')->whereRaw('lower(email) = lower(?)', [$email])->exists()) {
+                throw ValidationException::withMessages(['email' => "A user with email {$email} already exists."]);
+            }
+            if (mb_strlen((string) ($input['password'] ?? '')) < 8) {
+                throw ValidationException::withMessages(['password' => 'Password must be at least 8 characters.']);
+            }
+            $role = self::resolveRole($e, (string) ($input['role'] ?? 'Employee'));
+            self::assertCanGrant($e, $role);
+            $user = new User();
+            $user->name = trim((string) $input['name']);
+            $user->email = $email;
+            $user->password = Hash::make((string) $input['password']);
+            $user->type = self::typeForRole($role); // employee-role copies keep the employee tier
+            $user->lang = $e->ctx->user->lang ?? 'en';
+            $user->status = F::normalize((string) ($input['status'] ?? 'active')) === 'inactive' ? 'inactive' : 'active';
+            $user->created_by = $e->ctx->companyId ?? $e->ctx->user->id;
+            $user->save();
+            $user->syncRoles([$role]);
+
+            return $user->id;
+        };
+        $userUpdate = function (int $id, array $input, ModuleEngine $e): void {
+            $row = [];
+            if (! empty($input['name'])) {
+                $row['name'] = trim((string) $input['name']);
+            }
+            if (! empty($input['email'])) {
+                $email = trim((string) $input['email']);
+                if (DB::table('users')->whereRaw('lower(email) = lower(?)', [$email])->where('id', '!=', $id)->exists()) {
+                    throw ValidationException::withMessages(['email' => "A user with email {$email} already exists."]);
+                }
+                $row['email'] = $email;
+            }
+            if (! empty($input['status'])) {
+                $row['status'] = F::normalize((string) $input['status']) === 'inactive' ? 'inactive' : 'active';
+            }
+            if (! empty($input['role'])) {
+                $role = self::resolveRole($e, (string) $input['role']);
+                self::assertCanGrant($e, $role);
+                $row['type'] = self::typeForRole($role);
+                User::find($id)?->syncRoles([$role]);
+            }
+            if ($row) {
+                DB::table('users')->where('id', $id)->update($row + ['updated_at' => now()]);
+            }
+        };
+        $accountActions = [
+            'resetPassword' => [
+                'label' => 'Reset password', 'icon' => 'key', 'admin' => true,
+                'fields' => [F::field('password', 'New password', 'password', ['required' => true, 'help' => 'At least 8 characters.'])],
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
+                    $userId = $e->table() === 'employees' ? (int) DB::table('employees')->where('id', $id)->value('user_id') : $id;
+                    DB::table('users')->where('id', $userId)->update(['password' => Hash::make((string) $input['password']), 'updated_at' => now()]);
+                    self::revokeTokens($userId);
+
+                    return 'Password changed. Their open sessions were signed out.';
+                },
+            ],
+            'toggleLogin' => [
+                'label' => 'Enable / disable login', 'icon' => 'power', 'admin' => true, 'confirm' => 'Change whether this person can sign in?',
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
+                    $userId = $e->table() === 'employees' ? (int) DB::table('employees')->where('id', $id)->value('user_id') : $id;
+                    if ($userId === $e->ctx->user->id) {
+                        throw ValidationException::withMessages(['_' => 'You cannot disable your own login.']);
+                    }
+                    $status = DB::table('users')->where('id', $userId)->value('status') === 'active' ? 'inactive' : 'active';
+                    DB::table('users')->where('id', $userId)->update(['status' => $status, 'updated_at' => now()]);
+                    if ($status === 'inactive') {
+                        self::revokeTokens($userId);
+                    }
+
+                    return $status === 'active' ? 'Login enabled' : 'Login disabled';
+                },
+            ],
+        ];
+        foreach (['users', 'staff'] as $key) {
+            $defs[$key]['form'] = $userForm;
+            $defs[$key]['create'] = $userCreate;
+            $defs[$key]['update'] = $userUpdate;
+            $defs[$key]['rowActions'] = $accountActions;
+        }
+
+        // ---------------------------------------------------------------- employees (full profile)
+        foreach (ModuleRegistry::EMPLOYEE_COLUMNS as $key => $column) {
+            $defs['employees']['fields'][$key] = F::col($column);
+        }
+        $defs['employees']['fields']['shift'] = F::ref('shifts', 'shift_id', 'r.name', false);
+        $defs['employees']['fields']['attendancePolicy'] = F::ref('attendance_policies', 'attendance_policy_id', 'r.name', false);
+        $defs['employees']['form'] = [
+            F::field('name', 'Full name', 'text', ['required' => true]),
+            F::field('email', 'Email', 'email', ['required' => true]),
+            F::field('password', 'Password', 'password', ['mode' => 'create', 'help' => 'Optional. Blank = a random password; set one later with "Reset password".']),
+            F::field('department', 'Department', 'text', ['required' => true, 'options' => self::labels('departments'), 'help' => 'Pick one or type a new department.']),
+            F::field('designation', 'Designation', 'text', ['required' => true, 'options' => self::labels('designations')]),
+            F::field('location', 'Branch', 'text', ['options' => self::labels('branches')]),
+            F::field('shift', 'Shift', 'select', ['options' => self::labels('shifts')]),
+            F::field('attendancePolicy', 'Attendance policy', 'select', ['options' => self::labels('attendance_policies')]),
+            F::field('joined', 'Date of joining', 'date'),
+            F::field('employmentType', 'Employment type', 'select', ['options' => ['Full time', 'Part time', 'Contract', 'Intern', 'Probation'], 'default' => 'Full time']),
+            F::field('phone', 'Phone', 'tel'),
+            F::field('gender', 'Gender', 'select', ['options' => ['Male', 'Female', 'Other']]),
+            F::field('dateOfBirth', 'Date of birth', 'date'),
+            F::field('address1', 'Address line 1', 'text'),
+            F::field('address2', 'Address line 2', 'text'),
+            F::field('city', 'City', 'text'),
+            F::field('state', 'State', 'text'),
+            F::field('country', 'Country', 'text'),
+            F::field('postalCode', 'Postal code', 'text'),
+            F::field('emergencyName', 'Emergency contact name', 'text'),
+            F::field('emergencyRelation', 'Emergency contact relationship', 'text'),
+            F::field('emergencyPhone', 'Emergency contact number', 'tel'),
+            F::field('bankName', 'Bank name', 'text'),
+            F::field('accountHolder', 'Account holder', 'text'),
+            F::field('accountNumber', 'Account number', 'text'),
+            F::field('bankCode', 'Bank code (IFSC / SWIFT)', 'text'),
+            F::field('bankBranch', 'Bank branch', 'text'),
+            F::field('taxId', 'Tax payer ID (PAN)', 'text'),
+            $statusSelect(['Active', 'On Leave', 'Probation', 'Inactive'], 'Active'),
+        ];
+        $defs['employees']['rowActions'] = $accountActions;
+
+        // ---------------------------------------------------------------- leave & attendance approvals
+        $defs['leave']['statusLocked'] = true;
+        $defs['leave']['fields']['managerComments'] = F::col('manager_comments');
+        $defs['leave']['rowActions'] = self::approvalActions(
+            function (int $id, array $input) {
+                $leave = \App\Models\LeaveApplication::findOrFail($id);
+                // QA M6-B2: never approve a reversed / zero-day request (it would increase the balance)
+                if ((float) $leave->total_days <= 0 || ($leave->end_date && \Illuminate\Support\Carbon::parse($leave->end_date)->lt(\Illuminate\Support\Carbon::parse($leave->start_date)))) {
+                    throw ValidationException::withMessages(['_' => 'Cannot approve: the leave dates are invalid (end before start or 0 days).']);
+                }
+                // QA M6-B3: the balance of the year the leave starts in
+                $balance = \App\Models\LeaveBalance::where('employee_id', $leave->employee_id)
+                    ->where('leave_type_id', $leave->leave_type_id)->where('year', \Illuminate\Support\Carbon::parse($leave->start_date)->year)->first();
+                if ($balance && (float) $balance->remaining_days < (float) $leave->total_days) {
+                    throw ValidationException::withMessages(['_' => "Cannot approve: insufficient leave balance. Available {$balance->remaining_days} days, requested {$leave->total_days}."]);
+                }
+                $leave->update(['status' => 'approved', 'manager_comments' => $input['comments'] ?? null, 'approved_by' => auth()->id(), 'approved_at' => now()]);
+                $leave->createAttendanceRecords(); // marks the days on_leave and deducts the leave balance
+
+                return 'Leave approved — attendance marked and balance updated';
+            },
+            function (int $id, array $input) {
+                self::decide('leave_applications', $id, 'rejected', $input['comments'] ?? null);
+
+                return 'Leave rejected';
+            },
+        );
+
+        $defs['wfh']['statusLocked'] = true;
+        $defs['wfh']['fields']['managerComments'] = F::col('manager_comments');
+        $defs['wfh']['rowActions'] = self::approvalActions(
+            function (int $id, array $input) {
+                $app = \App\Models\WFHApplication::findOrFail($id);
+                $app->update(['status' => 'approved', 'manager_comments' => $input['comments'] ?? null, 'approved_by' => auth()->id(), 'approved_at' => now()]);
+                $app->refresh()->createAttendanceRecords();
+
+                return 'WFH approved — attendance marked as WFH';
+            },
+            function (int $id, array $input) {
+                $app = \App\Models\WFHApplication::findOrFail($id);
+                $app->update(['status' => 'rejected', 'manager_comments' => $input['comments'] ?? null, 'approved_by' => auth()->id(), 'approved_at' => now()]);
+                $app->refresh()->removeAttendanceRecords();
+
+                return 'WFH rejected';
+            },
+        );
+
+        $defs['attendanceRegularizations']['statusLocked'] = true;
+        $defs['attendanceRegularizations']['rowActions'] = self::approvalActions(
+            function (int $id, array $input) {
+                $reg = \App\Models\AttendanceRegularization::findOrFail($id);
+                $reg->update(['status' => 'approved', 'manager_comments' => $input['comments'] ?? null, 'approved_by' => auth()->id(), 'approved_at' => now()]);
+                $reg->applyToAttendanceRecord();
+
+                return 'Regularization approved — attendance record corrected';
+            },
+            function (int $id, array $input) {
+                self::decide('attendance_regularizations', $id, 'rejected', $input['comments'] ?? null);
+
+                return 'Regularization rejected';
+            },
+        );
+
+        $defs['timeEntries']['statusLocked'] = true;
+        $defs['timeEntries']['rowActions'] = self::approvalActions(
+            fn (int $id, array $input) => tap('Time entry approved', fn () => self::decide('time_entries', $id, 'approved', $input['comments'] ?? null)),
+            fn (int $id, array $input) => tap('Time entry rejected', fn () => self::decide('time_entries', $id, 'rejected', $input['comments'] ?? null)),
+        );
+
+        $defs['leaveBalances']['fields']['carriedForward'] = F::num('carried_forward');
+        $defs['leaveBalances']['fields']['adjustment'] = F::num('manual_adjustment');
+        $defs['leaveBalances']['fields']['adjustmentReason'] = F::col('adjustment_reason');
+        $defs['leaveBalances']['rowActions'] = [
+            'adjust' => [
+                'label' => 'Adjust balance', 'icon' => 'arrow-up-circle', 'admin' => true,
+                'fields' => [
+                    F::field('adjustment', 'Manual adjustment (days, can be negative)', 'number', ['required' => true]),
+                    F::field('reason', 'Reason', 'textarea', ['required' => true]),
+                ],
+                'handle' => function (int $id, array $input) {
+                    $balance = \App\Models\LeaveBalance::findOrFail($id);
+                    $balance->manual_adjustment = (float) $input['adjustment'];
+                    $balance->adjustment_reason = (string) $input['reason'];
+                    $balance->calculateRemainingDays();
+                    $balance->save();
+
+                    return "Balance adjusted — {$balance->remaining_days} days remaining";
+                },
+            ],
+        ];
+
+        // ---------------------------------------------------------------- lifecycle
+        $defs['transfers']['statusLocked'] = true;
+        $defs['transfers']['fields']['toDepartment'] = F::ref('departments', 'to_department_id');
+        $defs['transfers']['fields']['toDesignation'] = F::ref('designations', 'to_designation_id');
+        $defs['transfers']['rowActions'] = self::approvalActions(
+            function (int $id, array $input) {
+                $t = DB::table('employee_transfers')->find($id);
+                self::decide('employee_transfers', $id, 'approved', $input['comments'] ?? null, 'notes');
+                $changes = array_filter(['branch_id' => $t->to_branch_id, 'department_id' => $t->to_department_id, 'designation_id' => $t->to_designation_id]);
+                if ($changes) {
+                    DB::table('employees')->where('user_id', $t->employee_id)->update($changes + ['updated_at' => now()]);
+                }
+
+                return 'Transfer approved — the employee record was updated';
+            },
+            fn (int $id, array $input) => tap('Transfer rejected', fn () => self::decide('employee_transfers', $id, 'rejected', $input['comments'] ?? null, 'notes')),
+            'Pending', 'Notes',
+        );
+
+        $defs['promotions']['statusLocked'] = true;
+        $defs['promotions']['rowActions'] = self::approvalActions(
+            function (int $id) {
+                $p = DB::table('promotions')->find($id);
+                DB::table('promotions')->where('id', $id)->update(['status' => 'approved', 'updated_at' => now()]);
+                if ($p->designation_id) {
+                    DB::table('employees')->where('user_id', $p->employee_id)->update(['designation_id' => $p->designation_id, 'updated_at' => now()]);
+                }
+
+                return 'Promotion approved — the employee now has the new designation';
+            },
+            function (int $id) {
+                DB::table('promotions')->where('id', $id)->update(['status' => 'rejected', 'updated_at' => now()]);
+
+                return 'Promotion rejected';
+            },
+            'Pending', 'Notes (not stored)',
+        );
+
+        $defs['complaints']['fields']['deadline'] = F::date('resolution_deadline');
+        $defs['complaints']['fields']['resolution'] = F::col('resolution_action');
+        $defs['complaints']['rowActions'] = [
+            'assign' => [
+                'label' => 'Assign investigator', 'icon' => 'arrow-up-circle', 'admin' => true,
+                'visible' => fn (array $row) => in_array($row['status'], ['Submitted', 'Under Investigation'], true),
+                'fields' => [
+                    F::field('assignee', 'Assign to', 'select', ['required' => true, 'options' => self::people()]),
+                    F::field('deadline', 'Resolution deadline', 'date'),
+                ],
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
+                    $userId = $e->resolveUser((string) $input['assignee'], 'assignee');
+                    $current = DB::table('complaints')->where('id', $id)->value('status');
+                    DB::table('complaints')->where('id', $id)->update(array_filter([
+                        'assigned_to' => $userId,
+                        'resolution_deadline' => $input['deadline'] ?? null,
+                        'status' => $current === 'submitted' ? 'under investigation' : null,
+                        'updated_at' => now(),
+                    ]));
+
+                    return "Assigned to {$input['assignee']}";
+                },
+            ],
+            'resolve' => [
+                'label' => 'Resolve', 'icon' => 'check', 'tone' => 'primary', 'admin' => true,
+                'visible' => fn (array $row) => ! in_array($row['status'], ['Resolved', 'Dismissed'], true),
+                'fields' => [
+                    F::field('outcome', 'Outcome', 'select', ['required' => true, 'options' => ['Resolved', 'Dismissed'], 'default' => 'Resolved']),
+                    F::field('investigationNotes', 'Investigation notes', 'textarea', ['required' => true]),
+                    F::field('resolutionAction', 'Resolution action', 'textarea', ['required' => true]),
+                    F::field('resolutionDate', 'Resolution date', 'date', ['required' => true]),
+                    F::field('followUpAction', 'Follow-up action', 'textarea'),
+                    F::field('followUpDate', 'Follow-up date', 'date'),
+                ],
+                'handle' => function (int $id, array $input) {
+                    DB::table('complaints')->where('id', $id)->update([
+                        'status' => F::normalize((string) $input['outcome']) === 'dismissed' ? 'dismissed' : 'resolved',
+                        'investigation_notes' => $input['investigationNotes'], 'resolution_action' => $input['resolutionAction'],
+                        'resolution_date' => $input['resolutionDate'], 'follow_up_action' => $input['followUpAction'] ?? null,
+                        'follow_up_date' => ($input['followUpDate'] ?? '') ?: null, 'updated_at' => now(),
+                    ]);
+
+                    return 'Complaint ' . strtolower((string) $input['outcome']);
+                },
+            ],
+        ];
+
+        $defs['contractRenewals']['statusLocked'] = true;
+        $renewal = self::approvalActions(
+            function (int $id, array $input) {
+                DB::table('contract_renewals')->where('id', $id)->update(['status' => 'Approved', 'approved_by' => auth()->id(), 'approved_at' => now(), 'approval_notes' => $input['comments'] ?? null, 'updated_at' => now()]);
+
+                return 'Renewal approved — use "Process" to apply it to the contract';
+            },
+            function (int $id, array $input) {
+                DB::table('contract_renewals')->where('id', $id)->update(['status' => 'Rejected', 'approved_by' => auth()->id(), 'approved_at' => now(), 'approval_notes' => $input['comments'] ?? null, 'updated_at' => now()]);
+
+                return 'Renewal rejected';
+            },
+            'Pending', 'Approval notes',
+        );
+        $renewal['process'] = [
+            'label' => 'Process renewal', 'icon' => 'arrow-up-circle', 'tone' => 'primary', 'admin' => true,
+            'confirm' => 'Apply the new end date, salary and terms to the contract?',
+            'visible' => fn (array $row) => $row['status'] === 'Approved',
+            'handle' => function (int $id) {
+                $r = DB::table('contract_renewals')->find($id);
+                DB::table('employee_contracts')->where('id', $r->contract_id)->update([
+                    'end_date' => $r->new_end_date, 'basic_salary' => $r->new_basic_salary, 'allowances' => $r->new_allowances,
+                    'benefits' => $r->new_benefits, 'terms_conditions' => $r->new_terms_conditions, 'status' => 'Renewed', 'updated_at' => now(),
+                ]);
+                DB::table('contract_renewals')->where('id', $id)->update(['status' => 'Processed', 'updated_at' => now()]);
+
+                return 'Renewal processed — contract updated';
+            },
+        ];
+        $defs['contractRenewals']['rowActions'] = $renewal;
+
+        // ---------------------------------------------------------------- assets
+        $defs['assets']['rowActions'] = [
+            'assign' => [
+                'label' => 'Assign', 'icon' => 'arrow-up-circle', 'admin' => true,
+                'visible' => fn (array $row) => $row['status'] === 'Available',
+                'fields' => [
+                    F::field('employee', 'Employee', 'select', ['required' => true, 'options' => self::people()]),
+                    F::field('checkoutDate', 'Checkout date', 'date', ['required' => true]),
+                    F::field('expectedReturn', 'Expected return', 'date'),
+                    F::field('condition', 'Condition', 'select', ['options' => ['New', 'Good', 'Fair', 'Poor'], 'default' => 'Good']),
+                    F::field('notes', 'Notes', 'textarea'),
+                ],
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
+                    $employee = $e->resolveUser((string) $input['employee'], 'employee');
+                    DB::table('asset_assignments')->insert($e->autofill('asset_assignments', [
+                        'asset_id' => $id, 'employee_id' => $employee, 'checkout_date' => $input['checkoutDate'],
+                        'expected_return_date' => ($input['expectedReturn'] ?? '') ?: null,
+                        'checkout_condition' => strtolower((string) ($input['condition'] ?? 'good')),
+                        'notes' => $input['notes'] ?? null, 'assigned_by' => auth()->id(),
+                    ]));
+                    DB::table('assets')->where('id', $id)->update(['status' => 'assigned', 'updated_at' => now()]);
+
+                    return "Assigned to {$input['employee']}";
+                },
+            ],
+            'return' => [
+                'label' => 'Return', 'icon' => 'check', 'admin' => true,
+                'visible' => fn (array $row) => $row['status'] === 'Assigned',
+                'fields' => [
+                    F::field('checkinDate', 'Return date', 'date', ['required' => true]),
+                    F::field('condition', 'Condition', 'select', ['options' => ['New', 'Good', 'Fair', 'Poor'], 'default' => 'Good']),
+                    F::field('notes', 'Return notes', 'textarea'),
+                ],
+                'handle' => function (int $id, array $input) {
+                    $assignment = DB::table('asset_assignments')->where('asset_id', $id)->whereNull('checkin_date')->orderByDesc('id')->first();
+                    $condition = strtolower((string) ($input['condition'] ?? 'good'));
+                    if ($assignment) {
+                        DB::table('asset_assignments')->where('id', $assignment->id)->update([
+                            'checkin_date' => $input['checkinDate'], 'checkin_condition' => $condition,
+                            'notes' => trim(($assignment->notes ?? '') . "\n\nReturn notes: " . (($input['notes'] ?? '') ?: 'No notes provided.')),
+                            'received_by' => auth()->id(), 'updated_at' => now(),
+                        ]);
+                    }
+                    DB::table('assets')->where('id', $id)->update(['status' => 'available', 'condition' => $condition, 'updated_at' => now()]);
+
+                    return 'Asset returned';
+                },
+            ],
+            'maintenance' => [
+                'label' => 'Schedule maintenance', 'icon' => 'power', 'admin' => true,
+                'visible' => fn (array $row) => $row['status'] !== 'Disposed',
+                'fields' => [
+                    F::field('type', 'Maintenance type', 'text', ['required' => true]),
+                    F::field('startDate', 'Start date', 'date', ['required' => true]),
+                    F::field('endDate', 'End date', 'date'),
+                    F::field('cost', 'Cost', 'money'),
+                    F::field('supplier', 'Supplier', 'text'),
+                    F::field('details', 'Details', 'textarea'),
+                ],
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
+                    DB::table('asset_maintenances')->insert($e->autofill('asset_maintenances', [
+                        'asset_id' => $id, 'maintenance_type' => $input['type'], 'start_date' => $input['startDate'],
+                        'end_date' => ($input['endDate'] ?? '') ?: null, 'cost' => is_numeric($input['cost'] ?? null) ? (float) $input['cost'] : null,
+                        'status' => 'scheduled', 'details' => $input['details'] ?? null, 'supplier' => $input['supplier'] ?? null,
+                    ]));
+                    if ($input['startDate'] <= now()->toDateString()) {
+                        DB::table('assets')->where('id', $id)->update(['status' => 'under_maintenance', 'updated_at' => now()]);
+                    }
+
+                    return 'Maintenance scheduled';
+                },
+            ],
+        ];
+
+        // ---------------------------------------------------------------- recruitment & documents
+        $defs['jobPostings']['rowActions'] = [
+            'publish' => [
+                'label' => 'Publish', 'icon' => 'check', 'tone' => 'primary', 'admin' => true,
+                'visible' => fn (array $row) => $row['status'] !== 'Published',
+                'handle' => fn (int $id) => tap('Job posting published', fn () => DB::table('job_postings')->where('id', $id)->update(['status' => 'Published', 'is_published' => true, 'publish_date' => now(), 'updated_at' => now()])),
+            ],
+            'unpublish' => [
+                'label' => 'Unpublish', 'icon' => 'x', 'admin' => true,
+                'visible' => fn (array $row) => $row['status'] === 'Published',
+                'handle' => fn (int $id) => tap('Job posting unpublished', fn () => DB::table('job_postings')->where('id', $id)->update(['status' => 'Draft', 'is_published' => false, 'updated_at' => now()])),
+            ],
+        ];
+
+        $defs['documentAcknowledgments']['rowActions'] = [
+            'acknowledge' => [
+                'label' => 'Acknowledge', 'icon' => 'check', 'tone' => 'primary',
+                'visible' => fn (array $row, ModuleEngine $e) => in_array($row['status'], ['Pending', 'Overdue'], true)
+                    && ($e->ctx->isTenantAdmin() || $row['employee'] === $e->ctx->user->name),
+                'fields' => [F::field('note', 'Note (optional)', 'textarea')],
+                'handle' => function (int $id, array $input) {
+                    DB::table('document_acknowledgments')->where('id', $id)->update([
+                        'status' => 'Acknowledged', 'acknowledged_at' => now(), 'acknowledgment_note' => $input['note'] ?? null,
+                        'ip_address' => request()->ip(), 'user_agent' => substr((string) request()->userAgent(), 0, 255), 'updated_at' => now(),
+                    ]);
+
+                    return 'Document acknowledged';
+                },
+            ],
+        ];
+
+        // ---------------------------------------------------------------- payroll
+        $defs['employeeSalaries']['fields']['components'] = F::expr(
+            "(select string_agg(c.name, ', ' order by c.name) from salary_components c where c.id::text in (select jsonb_array_elements_text(coalesce(t.components::jsonb, '[]'::jsonb))))"
+        );
+        $defs['employeeSalaries']['form'] = [
+            F::field('employee', 'Employee', 'select', ['required' => true, 'options' => self::people()]),
+            F::field('gross', 'Basic salary', 'money', ['required' => true]),
+            F::field('components', 'Salary components', 'multiselect', ['options' => self::labels('salary_components'), 'help' => 'Earnings and deductions applied on payroll.']),
+            F::field('band', 'Notes', 'textarea'),
+            $statusSelect(['Active', 'Inactive'], 'Active'),
+        ];
+        $defs['employeeSalaries']['derive'] = function (array $row, array $input, bool $creating, ModuleEngine $e) {
+            if (array_key_exists('components', $input)) {
+                $names = array_filter(array_map('trim', explode(',', (string) $input['components'])));
+                $q = DB::table('salary_components as r');
+                $e->applyTenantScope($q, 'salary_components', 'r');
+                $ids = $names ? $q->whereIn('r.name', $names)->pluck('r.id')->map(fn ($v) => (int) $v)->all() : [];
+                $row['components'] = json_encode($ids);
+            }
+            if ($creating) {
+                $row['calculation_status'] = 'pending';
+            }
+
+            return $row;
+        };
+
+        $defs['payrollRuns']['statusLocked'] = true;
+        $defs['payrollRuns']['fields']['payslips'] = F::expr('(select count(*) from payslips p join payroll_entries pe on pe.id = p.payroll_entry_id where pe.payroll_run_id = t.id)', 'int');
+        $defs['payrollRuns']['form'] = [
+            F::field('period', 'Title', 'text', ['required' => true, 'placeholder' => 'Payroll November 2026']),
+            F::field('periodStart', 'Pay period start', 'date', ['required' => true]),
+            F::field('periodEnd', 'Pay period end', 'date', ['required' => true]),
+            F::field('payDate', 'Pay date', 'date', ['required' => true]),
+        ];
+        $defs['payrollRuns']['rowActions'] = [
+            'process' => [
+                'label' => 'Process payroll', 'icon' => 'arrow-up-circle', 'tone' => 'primary', 'admin' => true,
+                'confirm' => 'Calculate salaries for every employee with an active salary, from attendance in this period?',
+                'visible' => fn (array $row) => $row['status'] === 'Draft',
+                'handle' => function (int $id) {
+                    $run = \App\Models\PayrollRun::findOrFail($id);
+                    $run->processPayroll();
+                    $report = $run->report;
+                    $run->refresh();
+                    $message = "Payroll processed for {$run->employee_count} employee(s)";
+                    if (! empty($report['skipped'])) { // QA M7-B1
+                        $message .= '. Skipped (no basic salary): ' . implode(', ', array_slice($report['skipped'], 0, 5)) . (count($report['skipped']) > 5 ? ' …' : '');
+                    }
+                    if (! empty($report['unmarked'])) { // QA M7-B4
+                        $message .= ". {$report['unmarked']} unmarked weekday(s) counted as absent";
+                    }
+
+                    return $message;
+                },
+            ],
+            'generatePayslips' => [
+                'label' => 'Generate payslips', 'icon' => 'check', 'admin' => true,
+                'visible' => fn (array $row) => $row['status'] === 'Completed',
+                'handle' => function (int $id) {
+                    $made = 0;
+                    $failed = [];
+                    foreach (\App\Models\PayrollEntry::where('payroll_run_id', $id)->with('payrollRun')->get() as $entry) {
+                        if (\App\Models\Payslip::where('payroll_entry_id', $entry->id)->exists()) {
+                            continue;
+                        }
+                        $payslip = \App\Models\Payslip::create([
+                            'payroll_entry_id' => $entry->id, 'employee_id' => $entry->employee_id,
+                            'payslip_number' => \App\Models\Payslip::generatePayslipNumber($entry->employee_id, $entry->payrollRun->pay_date),
+                            'pay_period_start' => $entry->payrollRun->pay_period_start, 'pay_period_end' => $entry->payrollRun->pay_period_end,
+                            'pay_date' => $entry->payrollRun->pay_date, 'status' => 'generated', 'created_by' => auth()->id(),
+                        ]);
+                        try {
+                            $payslip->generatePDF();
+                        } catch (\Throwable $pdfError) {
+                            $failed[] = $payslip->payslip_number;
+                            report($pdfError);
+                        }
+                        $made++;
+                    }
+
+                    return $made === 0 ? 'All payslips already exist' : "{$made} payslip(s) generated" . ($failed ? ' (' . count($failed) . ' PDF(s) will be created on download)' : '');
+                },
+            ],
+        ];
+
+        $defs['payroll']['rowActions'] = [
+            'download' => [
+                'label' => 'Download PDF', 'icon' => 'download', 'ability' => 'read',
+                'handle' => fn (int $id) => ['message' => 'Preparing payslip…', 'data' => ['download' => "/payslips/{$id}/download"]],
+            ],
+            'markSent' => [
+                'label' => 'Mark as sent', 'icon' => 'check', 'admin' => true,
+                'visible' => fn (array $row) => $row['status'] === 'Generated',
+                'handle' => fn (int $id) => tap('Payslip marked as sent', fn () => DB::table('payslips')->where('id', $id)->update(['status' => 'sent', 'sent_at' => now(), 'updated_at' => now()])),
+            ],
+        ];
+
+        // ---------------------------------------------------------------- webhooks (old Settings → Webhooks)
+        $defs['webhooks'] = [
+            'title' => 'Webhooks', 'table' => 'webhooks', 'self' => null, 'employee' => 'hidden',
+            'scope' => function ($q, ModuleEngine $e) {
+                if (! $e->ctx->isSuperAdmin()) {
+                    $q->where('t.user_id', $e->ctx->companyId);
+                } else {
+                    $q->where('t.user_id', $e->ctx->user->id);
+                }
+            },
+            'fields' => [
+                'module' => F::col('module'),
+                'method' => F::col('method'),
+                'url' => F::col('url'),
+                'created' => F::expr('t.created_at::date', 'date'),
+            ],
+            'status' => F::statusConst('Active'),
+            'form' => [
+                F::field('module', 'Event', 'select', ['required' => true, 'options' => ['New User', 'New Appointment']]),
+                F::field('method', 'HTTP method', 'select', ['required' => true, 'options' => ['POST', 'GET'], 'default' => 'POST']),
+                F::field('url', 'URL', 'text', ['required' => true, 'placeholder' => 'https://example.com/hooks/hrms']),
+            ],
+            'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+                if (isset($row['url']) && ! filter_var($row['url'], FILTER_VALIDATE_URL)) {
+                    throw ValidationException::withMessages(['url' => 'Enter a valid URL (https://…).']);
+                }
+                if ($creating) {
+                    $row['user_id'] = $e->ctx->companyId ?? $e->ctx->user->id;
+                }
+
+                return $row;
+            },
+        ];
+
+        // ---------------------------------------------------------------- permissions per row action
+        // HR / Manager / custom roles need these (old routes' `permission:` middleware); the
+        // company owner always passes. See ModuleEngine::actionAllowed().
+        $actionPermissions = [
+            'users' => ['resetPassword' => 'reset-password-users', 'toggleLogin' => 'toggle-status-users'],
+            'staff' => ['resetPassword' => 'reset-password-users', 'toggleLogin' => 'toggle-status-users'],
+            'employees' => ['resetPassword' => 'edit-employees', 'toggleLogin' => 'edit-employees'],
+            'leave' => ['approve' => 'approve-leave-applications', 'reject' => 'reject-leave-applications'],
+            'wfh' => ['approve' => 'approve-wfh-applications', 'reject' => 'reject-wfh-applications'],
+            'attendanceRegularizations' => ['approve' => 'approve-attendance-regularizations', 'reject' => 'reject-attendance-regularizations'],
+            'timeEntries' => ['approve' => 'approve-time-entries', 'reject' => 'reject-time-entries'],
+            'leaveBalances' => ['adjust' => 'adjust-leave-balances'],
+            'transfers' => ['approve' => 'approve-employee-transfers', 'reject' => 'reject-employee-transfers'],
+            'promotions' => ['approve' => 'approve-promotions', 'reject' => 'reject-promotions'],
+            'complaints' => ['assign' => 'assign-complaints', 'resolve' => 'resolve-complaints'],
+            'contractRenewals' => ['approve' => 'approve-contract-renewals', 'reject' => 'reject-contract-renewals', 'process' => 'approve-contract-renewals'],
+            'assets' => ['assign' => 'assign-assets', 'return' => 'assign-assets', 'maintenance' => 'manage-asset-maintenance'],
+            'jobPostings' => ['publish' => 'publish-job-postings', 'unpublish' => 'publish-job-postings'],
+            'documentAcknowledgments' => ['acknowledge' => 'acknowledge-document-acknowledgments'],
+            'payrollRuns' => ['process' => 'process-payroll-runs', 'generatePayslips' => 'create-payslips'],
+            'payroll' => ['download' => 'download-payslips', 'markSent' => 'send-payslips'],
+        ];
+        foreach ($actionPermissions as $module => $map) {
+            foreach ($map as $action => $permission) {
+                if (isset($defs[$module]['rowActions'][$action])) {
+                    $defs[$module]['rowActions'][$action]['permission'] = $permission;
+                }
+            }
+        }
+
+        return $defs;
+    }
+}
