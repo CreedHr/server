@@ -80,24 +80,8 @@ class PermissionMap
         ];
     }
 
-    /**
-     * Employee tier: same map, except where two modules share one permission and the
-     * employee would otherwise get a back-office screen with a self-service permission
-     * (view-assets also unlocks maintenance/depreciation for staff).
-     */
-    public static function forEmployee(string $key, string $table): array
-    {
-        $p = self::for($key, $table);
-
-        return match ($key) {
-            'assetMaintenance' => ['read' => ['manage-asset-maintenance']] + $p,
-            'assetDepreciation' => ['read' => ['manage-any-assets'], 'create' => [], 'update' => [], 'delete' => []] + $p,
-            default => $p,
-        };
-    }
-
-    /** Modules an employee can never get, whatever the Employee role holds (accounts, secrets). */
-    public const EMPLOYEE_NEVER = ['users', 'staff', 'webhooks'];
+    /** Clock in / clock out (dashboard card) for the employee tier. */
+    public const CLOCK = 'clock-in-out';
 
     /** Extra permission names that unlock the SPA's bespoke pages for the staff tier. */
     public const PAGES = [
@@ -106,13 +90,8 @@ class PermissionMap
         'settings' => ['manage-settings', 'manage-system-settings', 'manage-brand-settings', 'manage-currency-settings', 'manage-email-settings'],
         'mediaLibrary' => ['manage-media', 'view-media', 'manage-any-media', 'manage-own-media'],
         'calendar' => ['manage-calendar', 'view-calendar'],
+        'integrations' => ['manage-integrations', 'view-integrations'],
     ];
-
-    /** Bespoke pages the employee tier can be given through the Employee role. */
-    public const EMPLOYEE_PAGES = ['calendar', 'mediaLibrary'];
-
-    /** Clock in / clock out (dashboard card) for the employee tier. */
-    public const CLOCK = 'clock-in-out';
 
     /** Settings group → permission that unlocks it (old SettingsController). */
     public const SETTINGS = [

@@ -14,7 +14,8 @@ use Modules\Recruitment\Models\RecruitmentApplication;
 Route::model('application', RecruitmentApplication::class);
 Route::model('candidateProfile', CandidateProfile::class);
 
-Route::prefix('api/recruitment')->name('api.recruitment.')->group(function () {
+// Included from routes/api.php (v1 group), so the URL is /api/v1/recruitment/...
+Route::prefix('recruitment')->name('api.recruitment.')->group(function () {
 
     Route::middleware('recruitment.permission:recruitment.view')->group(function () {
         Route::get('requisitions', [JobRequisitionController::class, 'index'])->name('requisitions.index');

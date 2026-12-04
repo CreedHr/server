@@ -183,6 +183,15 @@ class PlatformController extends Controller
                     $this->f('metaImage', 'Meta image path', 'text', ['rules' => 'nullable|string']),
                 ],
             ],
+            'google-calendar' => [
+                'label' => 'Google Calendar', 'description' => 'Service-account JSON used to sync interviews and meetings to Google Calendar.',
+                'tiers' => ['superadmin'], 'store' => 'settings',
+                'fields' => [
+                    $this->f('googleCalendarEnabled', 'Enable Google Calendar sync', 'switch'),
+                    $this->f('googleCalendarId', 'Calendar ID', 'text', ['rules' => 'nullable|string|max:255', 'help' => 'The calendar the events are written to (e.g. team@company.com).']),
+                    $this->f('googleCalendarJsonPath', 'Service-account JSON path', 'text', ['help' => 'Upload the JSON file below; the path is filled automatically.']),
+                ],
+            ],
             'referral' => [
                 'label' => 'Referral program', 'description' => 'Commission companies earn when companies they referred buy a plan.',
                 'tiers' => ['superadmin'], 'store' => 'referral',
@@ -401,6 +410,23 @@ class PlatformController extends Controller
         \App\Api\SchemaCache::flush();
 
         return response()->json(['message' => 'Application cache cleared']);
+    }
+
+    /** POST /platform/settings/google-calendar — uploads the service-account JSON. */
+    public function uploadGoogleCalendar(Request $request): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        if (! $ctx->isSuperAdmin()) {
+            throw new HttpException(403, 'Super admin only.');
+        }
+        $request->validate(['file' => 'required|file|mimes:json|max:2048']);
+        $path = $request->file('file')->store('google-calendar', 'public');
+        DB::table('settings')->updateOrInsert(
+            ['user_id' => $ctx->user->id, 'key' => 'googleCalendarJsonPath'],
+            ['value' => $path, 'updated_at' => now(), 'created_at' => now()]
+        );
+
+        return response()->json(['message' => 'Google Calendar credentials uploaded.', 'path' => $path]);
     }
 
     /** Ends an impersonation session started by "Login as company" (revokes the current token). */

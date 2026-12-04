@@ -78,9 +78,15 @@ class F
         return ['key' => $key, 'label' => $label, 'type' => $type] + $extra;
     }
 
-    public static function expr(string $sql, ?string $cast = null): array
+    public static function expr(string $sql, ?string $cast = null, bool $writable = false): array
     {
-        return ['kind' => 'expr', 'sql' => $sql, 'cast' => $cast];
+        return ['kind' => 'expr', 'sql' => $sql, 'cast' => $cast, 'writable' => $writable];
+    }
+
+    /** Numeric column with an inclusive range (validated server-side). */
+    public static function ranged(string $column, float $min, float $max, bool $integer = false): array
+    {
+        return self::col($column, $integer ? 'int' : 'number', ['min' => $min, 'max' => $max]);
     }
 
     public static function none(): array

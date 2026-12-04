@@ -1,9 +1,19 @@
 <?php
 
 use App\Http\Controllers\Api\V1\AccountController;
+use App\Http\Controllers\Api\V1\AiController;
+use App\Http\Controllers\Api\V1\AttachmentController;
 use App\Http\Controllers\Api\V1\AuthController;
+use App\Http\Controllers\Api\V1\BillingController;
+use App\Http\Controllers\Api\V1\CareersController;
+use App\Http\Controllers\Api\V1\ExportController;
+use App\Http\Controllers\Api\V1\IntegrationController;
+use App\Http\Controllers\Api\V1\PublicController;
 use App\Http\Controllers\Api\V1\ModuleController;
 use App\Http\Controllers\Api\V1\PlatformController;
+use App\Http\Controllers\Api\V1\PlatformLanguagesController;
+use App\Http\Controllers\Api\V1\PlatformPaymentsController;
+use App\Http\Controllers\Api\V1\PlatformPermissionsController;
 use App\Http\Controllers\MediaController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
 use Illuminate\Support\Facades\Route;
@@ -20,24 +30,88 @@ Route::prefix('v1')->group(function () {
         'time' => now()->toIso8601String(),
     ]));
 
-    Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:20,1');
-    Route::post('auth/register', [AuthController::class, 'register'])->middleware('throttle:5,1'); // QA M1-B1
+    Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:auth-login');
+    Route::post('auth/register', [AuthController::class, 'register'])->middleware('throttle:auth-register');
+    Route::post('auth/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:auth-password');
+    Route::post('auth/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:auth-password');
+    Route::get('auth/email/verify/{id}/{hash}', [AuthController::class, 'verifyEmail'])
+        ->middleware(['signed', 'throttle:auth-password'])->name('api.verify-email');
 
-    // QA M1-B2: expired plans → 402 plan_expired (billing/profile/auth stay open)
-    Route::middleware(['auth:sanctum', \App\Http\Middleware\ApiPlanAccess::class])->group(function () {
+    // ---------------------------------------------------------------- public site
+    // Everything the marketing site / careers portal needs without a login. No plan gate.
+    Route::prefix('public')->middleware('throttle:public')->group(function () {
+        Route::get('site', [PublicController::class, 'site']);
+        Route::get('pages/{slug}', [PublicController::class, 'page']);
+        Route::post('contact', [PublicController::class, 'contact'])->middleware('throttle:public-form');
+        Route::post('subscribe', [PublicController::class, 'subscribe'])->middleware('throttle:public-form');
+        Route::get('translations/{locale}', [PublicController::class, 'translations']);
+        Route::get('initial-locale', [PublicController::class, 'initialLocale']);
+        Route::post('cookie-consent', [PublicController::class, 'cookieConsent'])->middleware('throttle:public-form');
+
+        // careers portal (formerly Modules/Recruitment/Routes/careers.php)
+        Route::get('careers', [CareersController::class, 'index']);
+        Route::get('careers/track', [CareersController::class, 'track']);
+        Route::get('careers/{slug}', [CareersController::class, 'show']);
+        Route::post('careers/{jobPosting}/apply', [CareersController::class, 'apply'])
+            ->whereNumber('jobPosting')->middleware('throttle:public-form');
+
+        // public campus drive application form
+        Route::get('campus/{token}', [CareersController::class, 'campus']);
+        Route::post('campus/{token}/apply', [CareersController::class, 'campusApply'])->middleware('throttle:public-form');
+    });
+
+    // session routes stay reachable so the app can show "plan expired" and let users sign out
+    Route::middleware('auth:sanctum')->group(function () {
         Route::get('auth/me', [AuthController::class, 'me']);
         Route::post('auth/logout', [AuthController::class, 'logout']);
         Route::patch('auth/password', [AuthController::class, 'password']);
+        Route::post('auth/confirm-password', [AuthController::class, 'confirmPassword']);
+        Route::delete('profile', [AccountController::class, 'deleteProfile']);
+        Route::post('auth/email/verification-notification', [AuthController::class, 'sendVerification'])->middleware('throttle:auth-password');
+        Route::post('auth/impersonate/{user}', [AuthController::class, 'impersonate'])->whereNumber('user');
+
+        // buying a plan must work even when the current plan already expired
+        Route::get('billing/gateways', [BillingController::class, 'gateways']);
+        Route::get('billing/orders', [BillingController::class, 'orders']);
+        Route::post('billing/checkout', [BillingController::class, 'checkout'])->middleware('throttle:billing');
+        Route::post('billing/stripe/confirm', [BillingController::class, 'stripeConfirm'])->middleware('throttle:billing');
+        Route::post('billing/razorpay/confirm', [BillingController::class, 'razorpayConfirm'])->middleware('throttle:billing');
+
+        Route::get('public/cookie-consent/download', [PublicController::class, 'cookieDownload']);
+    });
+
+    Route::middleware(['auth:sanctum', 'plan.access'])->group(function () {
 
         Route::get('dashboard', [WorkspaceController::class, 'dashboard']);
         Route::get('attendance/today', [WorkspaceController::class, 'today']);
         Route::post('attendance/clock-in', [WorkspaceController::class, 'clockIn']);
         Route::post('attendance/clock-out', [WorkspaceController::class, 'clockOut']);
+        Route::get('pay/summary', [WorkspaceController::class, 'paySummary']);
         Route::get('plans', [WorkspaceController::class, 'plans']);
         Route::get('settings', [WorkspaceController::class, 'settings']);
         Route::put('settings', [WorkspaceController::class, 'saveSettings']);
         Route::get('calendar', [WorkspaceController::class, 'calendar']);
         Route::get('admin/overview', [WorkspaceController::class, 'adminOverview']);
+
+        // centralized third-party integrations (company-owned; platform rows for the super admin)
+        Route::get('integrations', [IntegrationController::class, 'index']);
+        Route::post('integrations', [IntegrationController::class, 'store']);
+        Route::get('integrations/logs', [IntegrationController::class, 'logs']);
+        Route::get('integrations/templates', [IntegrationController::class, 'templates']);
+        Route::put('integrations/templates', [IntegrationController::class, 'saveTemplate']);
+        Route::delete('integrations/templates/{key}/{channel}', [IntegrationController::class, 'deleteTemplate']);
+        Route::get('integrations/webhooks', [IntegrationController::class, 'webhooks']);
+        Route::post('integrations/webhooks', [IntegrationController::class, 'storeWebhook']);
+        Route::put('integrations/webhooks/{id}', [IntegrationController::class, 'updateWebhook'])->whereNumber('id');
+        Route::delete('integrations/webhooks/{id}', [IntegrationController::class, 'destroyWebhook'])->whereNumber('id');
+        Route::get('integrations/plans', [IntegrationController::class, 'plans']);
+        Route::put('integrations/plans/{plan}', [IntegrationController::class, 'savePlan'])->whereNumber('plan');
+        Route::put('integrations/{id}', [IntegrationController::class, 'update'])->whereNumber('id');
+        Route::delete('integrations/{id}', [IntegrationController::class, 'destroy'])->whereNumber('id');
+        Route::post('integrations/{id}/test', [IntegrationController::class, 'test'])->whereNumber('id');
+
+        // AI assistant — company's own provider, tenant-scoped context, per-user rate limit
+        Route::post('ai/assistant', [AiController::class, 'ask'])->middleware('throttle:ai');
 
         Route::get('modules', [ModuleController::class, 'index']);
         Route::get('modules/{module}', [ModuleController::class, 'list']);
@@ -56,7 +130,26 @@ Route::prefix('v1')->group(function () {
         Route::get('platform/settings', [PlatformController::class, 'settings']);
         Route::put('platform/settings/{group}', [PlatformController::class, 'saveSettings']);
         Route::post('platform/settings/email/test', [PlatformController::class, 'testEmail']);
+        Route::post('platform/settings/google-calendar', [PlatformController::class, 'uploadGoogleCalendar']);
         Route::post('platform/cache/clear', [PlatformController::class, 'clearCache']);
+
+        // payment gateway credentials / switches (super admin)
+        Route::get('platform/payments', [PlatformPaymentsController::class, 'index']);
+        Route::put('platform/payments', [PlatformPaymentsController::class, 'save']);
+        Route::post('platform/payments/test', [PlatformPaymentsController::class, 'test']);
+
+        // permission + translation administration (super admin)
+        Route::get('platform/permissions', [PlatformPermissionsController::class, 'index']);
+        Route::post('platform/permissions', [PlatformPermissionsController::class, 'store']);
+        Route::put('platform/permissions/{id}', [PlatformPermissionsController::class, 'update'])->whereNumber('id');
+        Route::delete('platform/permissions/{id}', [PlatformPermissionsController::class, 'destroy'])->whereNumber('id');
+        Route::get('platform/languages', [PlatformLanguagesController::class, 'index']);
+        Route::get('platform/languages/{locale}', [PlatformLanguagesController::class, 'show']);
+        Route::put('platform/languages/{locale}', [PlatformLanguagesController::class, 'save']);
+
+        // exports that used to be web download routes
+        Route::get('exports/holidays.ics', [ExportController::class, 'holidaysIcal']);
+        Route::get('exports/assets-depreciation.csv', [ExportController::class, 'depreciationCsv']);
 
         // company account features
         Route::get('roles', [AccountController::class, 'roles']);
@@ -71,11 +164,18 @@ Route::prefix('v1')->group(function () {
         Route::post('plans/trial', [AccountController::class, 'startTrial']);
         Route::get('payslips/{id}/download', [AccountController::class, 'payslip'])->whereNumber('id');
 
+        // module attachments that used to be served by web download routes
+        Route::get('attachments/{module}/{id}/{field}', [AttachmentController::class, 'download'])
+            ->whereNumber('id');
+
         // media library (reuses the existing JSON MediaController)
         Route::get('media', [MediaController::class, 'index']);
         Route::post('media/batch', [MediaController::class, 'batchStore']);
         Route::get('media/{id}/download', [MediaController::class, 'download'])->whereNumber('id');
         Route::delete('media/{id}', [MediaController::class, 'destroy'])->whereNumber('id');
         Route::post('media/directories', [MediaController::class, 'createDirectory']);
+
+        // enterprise ATS endpoints (pipelines, applications, analytics) that lived in the module
+        require base_path('Modules/Recruitment/Routes/api.php');
     });
 });

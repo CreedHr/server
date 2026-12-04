@@ -7,6 +7,9 @@ use App\Models\Plan;
 use App\Observers\UserObserver;
 use App\Observers\PlanObserver;
 use App\Providers\AssetServiceProvider;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -32,6 +35,16 @@ class AppServiceProvider extends ServiceProvider
         
         // Register the PlanObserver
         Plan::observe(PlanObserver::class);
+
+        // Named rate limiters. A bare `throttle:5,1` uses one counter per IP for the whole app,
+        // so a small limit on one form would also throttle every other endpoint for that IP.
+        RateLimiter::for('public', fn (Request $r) => Limit::perMinute(120)->by($r->ip()));
+        RateLimiter::for('public-form', fn (Request $r) => Limit::perMinute(10)->by($r->ip()));
+        RateLimiter::for('auth-login', fn (Request $r) => Limit::perMinute(20)->by(strtolower((string) $r->input('email')) . '|' . $r->ip()));
+        RateLimiter::for('auth-register', fn (Request $r) => Limit::perMinute(10)->by($r->ip()));
+        RateLimiter::for('auth-password', fn (Request $r) => Limit::perMinute(6)->by(strtolower((string) $r->input('email')) . '|' . $r->ip()));
+        RateLimiter::for('ai', fn (Request $r) => Limit::perMinute(30)->by(optional($r->user())->id ?: $r->ip()));
+        RateLimiter::for('billing', fn (Request $r) => Limit::perMinute(10)->by(optional($r->user())->id ?: $r->ip()));
 
         // Configure dynamic storage disks
         try {

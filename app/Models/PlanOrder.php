@@ -76,8 +76,13 @@ class PlanOrder extends Model
             'processed_by' => $processedBy
         ]);
 
-        // Assign plan to user when approved (QA M1-B5/B7: free plans never expire, a paid plan ends the trial)
-        \App\Api\Billing::assign((int) $this->user_id, \Illuminate\Support\Facades\DB::table('plans')->find($this->plan_id), $this->billing_cycle === 'yearly');
+        // Assign plan to user when approved
+        $expiresAt = $this->billing_cycle === 'yearly' ? now()->addYear() : now()->addMonth();
+        $this->user->update([
+            'plan_id' => $this->plan_id,
+            'plan_expire_date' => $expiresAt,
+            'plan_is_active' => 1,
+        ]);
 
         // Create referral record if user was referred, passing billing cycle information
         \App\Http\Controllers\ReferralController::createReferralRecord($this->user->fresh(), $this->billing_cycle);

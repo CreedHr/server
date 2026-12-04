@@ -21,10 +21,18 @@ class CheckPlanAccess
             return $next($request);
         }
 
+        $wantsJson = $request->expectsJson() || $request->is('api/*');
+
         // Only company users need plan checks
         if ($user->type !== 'company') {
             $company = User::find($user->created_by);
             if ($company && $company->type === 'company' && $company->isPlanExpired()) {
+                if ($wantsJson) {
+                    return response()->json([
+                        'message' => __('Your company plan has expired. Please renew your subscription.'),
+                        'code' => 'plan_expired',
+                    ], 402);
+                }
                 auth()->logout();
                 return redirect()->route('login')->with('error', __('Access denied. Only company users can access this area.'));
             }
@@ -36,19 +44,12 @@ class CheckPlanAccess
 
             if ($user->isTrialExpired()) {
                 $message = __('Your trial period has expired. Please subscribe to a plan to continue.');
-                // Reset trial status
-                $user->update([
-                    'plan_id' => null,
-                    'is_trial' => 0,
-                    'trial_expire_date' => null
-                ]);
             } elseif ($user->isPlanExpired()) {
                 $message = __('Your plan has expired. Please renew your subscription.');
-                // Reset expired plan
-                $user->update([
-                    'plan_id' => null,
-                    'plan_expire_date' => null
-                ]);
+            }
+
+            if ($wantsJson) {
+                return response()->json(['message' => $message, 'code' => 'plan_expired'], 402);
             }
 
             return redirect()->route('plans.index')->with('error', $message);

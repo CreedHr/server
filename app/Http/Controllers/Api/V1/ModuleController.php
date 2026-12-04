@@ -42,14 +42,14 @@ class ModuleController extends Controller
             ];
         }
 
-        // bespoke SPA pages: company owner/super admin by tier, HR / Manager / custom roles and
-        // employees by their role's permissions (employees only ever get calendar + media)
+        // bespoke SPA pages: company owner/super admin by tier, employees by the old defaults,
+        // HR / Manager / custom roles by their permissions (PermissionMap::PAGES)
         $pages = [];
         foreach (\App\Api\PermissionMap::PAGES as $page => $permissions) {
             $pages[$page] = match ($ctx->tier) {
                 'superadmin', 'company' => true,
                 'staff' => $ctx->can($permissions),
-                default => in_array($page, \App\Api\PermissionMap::EMPLOYEE_PAGES, true) && $ctx->can($permissions),
+                default => in_array($page, ['calendar', 'mediaLibrary'], true),
             };
         }
         $pages['admin'] = $ctx->isSuperAdmin();

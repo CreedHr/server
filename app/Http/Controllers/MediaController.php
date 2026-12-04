@@ -336,24 +336,24 @@ class MediaController extends Controller
         return null;
     }
 
-    /** QA M1-B4: plans.storage_limit is in GB → bytes (was ×1024², so 5 GB allowed only 5 MiB). */
+    /** Plan storage_limit is in GB; the quota is compared in bytes. */
     private function getUserStorageLimit($user)
     {
-        $company = $user->type === 'company' ? $user : ($user->created_by ? User::find($user->created_by) : null);
-        if ($company && $company->plan && (float) $company->plan->storage_limit > 0) {
-            return (int) round((float) $company->plan->storage_limit * 1024 ** 3);
-        }
+        $plan = $user->type === 'company' ? $user->plan : User::find($user->created_by)?->plan;
 
-        return null;
+        return $plan ? (float) $plan->storage_limit * 1024 * 1024 * 1024 : null;
     }
 
-    /** QA M1-B4: one usage source — bytes of media files owned by the company and its users (same as GET /plans). */
+    /** One source of truth: the bytes of every media row owned by the company's users. */
     private function getUserStorageUsage($user)
     {
-        $companyId = $user->type === 'company' ? $user->id : ($user->created_by ?: $user->id);
-        $ids = User::where('created_by', $companyId)->pluck('id')->push($companyId)->all();
+        $companyId = $user->type === 'company' ? $user->id : $user->created_by;
+        if (! $companyId) {
+            return (float) $user->storage_limit;
+        }
+        $ids = User::where('created_by', $companyId)->orWhere('id', $companyId)->pluck('id');
 
-        return (int) \Illuminate\Support\Facades\DB::table('media')->whereIn('created_by', $ids)->sum('size');
+        return (float) Media::whereIn('created_by', $ids)->sum('size');
     }
 
     private function updateStorageUsage($user, $size)

@@ -59,7 +59,6 @@ class AccountController extends Controller
         if ($ctx->isSuperAdmin()) {
             return $q;
         }
-        \App\Api\CompanyFeatures::ensureDefaultRoles($ctx->companyId); // QA M2-B1
 
         return $q->whereIn('created_by', $ctx->companyUserIds)->whereNotIn('name', self::SYSTEM_ROLES);
     }
@@ -91,8 +90,6 @@ class AccountController extends Controller
             'label' => $role->label ?: Str::headline($role->name),
             'description' => $role->description,
             'system' => in_array($role->name, self::SYSTEM_ROLES, true),
-            // the Employee role governs every employee login; it can't be renamed or deleted
-            'employee' => \App\Api\CompanyFeatures::isEmployeeRole($role),
             'users' => DB::table('model_has_roles')->where('role_id', $role->id)->count(),
             'permissions' => $role->permissions->pluck('name')->values(),
         ];
@@ -129,55 +126,29 @@ class AccountController extends Controller
             'permissions' => 'array',
             'permissions.*' => 'string',
         ]);
-        $data['label'] = trim(preg_replace('/\s+/', ' ', $data['label']));
         $slug = Str::slug($data['label']);
-        // QA M2-B3: reserved names are compared on the normalised label and slug, on create and update
-        $reserved = ['superadmin', 'super-admin', 'company', 'company-admin', 'admin', 'owner', 'employee'];
-        $unchanged = $role && strtolower((string) ($role->label ?: $role->name)) === strtolower($data['label']);
-        if (! $unchanged && ($slug === '' || in_array($slug, $reserved, true) || in_array(str_replace('-', '', $slug), ['superadmin', 'companyadmin'], true))) {
+        // compare the human label too: "Super Admin" must not slip past as "super-admin"
+        $reserved = array_merge(self::SYSTEM_ROLES, ['employee', 'hr', 'manager', 'company-admin', 'company-admin-']);
+        if (in_array($slug, $reserved, true) || in_array(strtolower(trim($data['label'])), ['super admin', 'company admin', 'employee', 'hr', 'manager'], true)) {
             throw ValidationException::withMessages(['label' => 'That name is reserved.']);
         }
-        // QA M2-B2: names are unique per company (internal spatie name is prefixed with the tenant)
-        $owner = $this->roleOwner($request, $ctx, $role);
-        $ownerUsers = DB::table('users')->where('id', $owner)->orWhere('created_by', $owner)->pluck('id')->all();
-        $clash = Role::whereIn('created_by', $ownerUsers)
-            ->where(fn ($w) => $w->whereRaw('lower(label) = ?', [strtolower($data['label'])])->orWhere('name', $slug)->orWhere('name', "c{$owner}-{$slug}"))
+        // role names are unique inside a tenant, not across the whole platform
+        $clash = Role::where('name', $slug)->where('guard_name', 'web')
+            ->when(! $ctx->isSuperAdmin(), fn ($q) => $q->where('created_by', $ctx->user->id))
             ->when($role, fn ($q) => $q->where('id', '!=', $role->id))->exists();
         if ($clash) {
             throw ValidationException::withMessages(['label' => "A role named '{$data['label']}' already exists."]);
         }
-        $requested = array_values(array_unique($data['permissions'] ?? []));
+        $requested = $data['permissions'] ?? [];
         $allowed = $this->allowedPermissions($ctx)->whereIn('name', $requested)->pluck('name')->all();
-        // permissions the role already holds may be kept (seeded roles carry some that aren't grantable now)
-        $kept = $role ? array_values(array_intersect($requested, $role->permissions->pluck('name')->all())) : [];
-        $allowed = array_values(array_unique(array_merge($allowed, $kept)));
         $dropped = array_values(array_diff($requested, $allowed));
-        if ($dropped) { // QA M2-B6: say which permissions can't be granted instead of dropping them
-            throw ValidationException::withMessages(['permissions' => 'These permissions are unknown or not yours to grant: ' . implode(', ', array_slice($dropped, 0, 10)) . (count($dropped) > 10 ? ' …' : '')]);
+        if ($dropped) {
+            throw ValidationException::withMessages([
+                'permissions' => 'These permissions are not available to you: ' . implode(', ', $dropped) . '.',
+            ]);
         }
 
-        return [$data, $unchanged ? $role->name : "c{$owner}-{$slug}", $allowed];
-    }
-
-    /** Company that owns a role being created/edited. QA M2-B5: the super admin must name one. */
-    private function roleOwner(Request $request, ApiContext $ctx, ?Role $role): int
-    {
-        if ($role) {
-            $creator = (int) $role->created_by;
-            $type = DB::table('users')->where('id', $creator)->value('type');
-
-            return $type === 'company' ? $creator : (int) (DB::table('users')->where('id', $creator)->value('created_by') ?: $creator);
-        }
-        if ($ctx->isSuperAdmin()) {
-            $company = (int) $request->input('company_id');
-            if (! $company || ! DB::table('users')->where('id', $company)->where('type', 'company')->exists()) {
-                throw ValidationException::withMessages(['company_id' => 'Choose the company this role belongs to.']);
-            }
-
-            return $company;
-        }
-
-        return (int) $ctx->companyId;
+        return [$data, $slug, $allowed];
     }
 
     public function storeRole(Request $request): JsonResponse
@@ -190,7 +161,7 @@ class AccountController extends Controller
         $role->label = $data['label'];
         $role->description = $data['description'] ?? null;
         $role->guard_name = 'web';
-        $role->created_by = $ctx->isSuperAdmin() ? $this->roleOwner($request, $ctx, null) : $ctx->user->id;
+        $role->created_by = $ctx->user->id;
         $role->save();
         $role->syncPermissions($allowed);
 
@@ -206,10 +177,6 @@ class AccountController extends Controller
             throw ValidationException::withMessages(['label' => 'System roles cannot be changed.']);
         }
         $this->assertNotAbove($ctx, $role);
-        if (\App\Api\CompanyFeatures::isEmployeeRole($role)
-            && strtolower(trim((string) $request->input('label'))) !== strtolower((string) ($role->label ?: 'Employee'))) {
-            throw ValidationException::withMessages(['label' => 'The Employee role cannot be renamed. You can change its permissions.']);
-        }
         [$data, $slug, $allowed] = $this->validateRole($request, $ctx, $role);
         $oldName = $role->name;
         $role->name = $slug;
@@ -232,7 +199,7 @@ class AccountController extends Controller
         $this->assertAdmin($ctx, 'delete-roles');
         $role = $this->rolesQuery($ctx)->findOrFail($id);
         $this->assertNotAbove($ctx, $role);
-        if (in_array($role->name, self::SYSTEM_ROLES, true) || \App\Api\CompanyFeatures::isEmployeeRole($role)) {
+        if (in_array($role->name, array_merge(self::SYSTEM_ROLES, ['employee']), true)) {
             throw ValidationException::withMessages(['_' => 'This role is required by the system and cannot be deleted.']);
         }
         if (DB::table('model_has_roles')->where('role_id', $role->id)->exists()) {
@@ -290,6 +257,31 @@ class AccountController extends Controller
 
     // ------------------------------------------------------------------ referral (company side)
 
+    /** DELETE /profile — closes the caller's own account (password confirmation required). */
+    public function deleteProfile(Request $request): JsonResponse
+    {
+        $data = $request->validate(['password' => 'required|string']);
+        $user = $request->user();
+        if (! \Illuminate\Support\Facades\Hash::check($data['password'], $user->password)) {
+            throw ValidationException::withMessages(['password' => 'That password is incorrect.']);
+        }
+        if ($user->type === 'company') {
+            throw ValidationException::withMessages([
+                'password' => 'A company owner cannot close the account here. Transfer the company to another administrator or contact support.',
+            ]);
+        }
+        if ($user->type === 'superadmin') {
+            throw ValidationException::withMessages(['password' => 'The super admin account cannot be deleted through the API.']);
+        }
+
+        $userId = $user->id;
+        $user->tokens()->delete();
+        DB::table('employees')->where('user_id', $userId)->delete();
+        $user->delete();
+
+        return response()->json(['ok' => true, 'message' => 'Your account has been closed.']);
+    }
+
     public function referralSummary(Request $request): JsonResponse
     {
         $ctx = $this->ctx($request);
@@ -336,13 +328,8 @@ class AccountController extends Controller
         if (! $plan || $plan->is_trial !== 'on' || (int) $plan->trial_day <= 0) {
             throw ValidationException::withMessages(['plan' => 'This plan has no free trial.']);
         }
-        // trial_day stays set after a paid upgrade clears the trial flags (Billing::assign), so it marks "trial used"
-        if ($company->is_trial === 'on' || $company->is_trial === '1' || $company->trial_expire_date || (int) $company->trial_day > 0) {
+        if ($company->is_trial === 'on' || $company->is_trial === '1' || $company->trial_expire_date) {
             throw ValidationException::withMessages(['plan' => 'Your company has already used its free trial.']);
-        }
-        $current = $company->plan_id ? DB::table('plans')->find($company->plan_id) : null;
-        if ($current && ! \App\Api\Billing::isFree($current) && ! \App\Api\Billing::expired($company)) { // QA M1-B8
-            throw ValidationException::withMessages(['plan' => 'You are already on a paid plan.']);
         }
         DB::table('users')->where('id', $company->id)->update([
             'plan_id' => $plan->id, 'is_trial' => 'on', 'trial_day' => $plan->trial_day, 'plan_is_active' => 1,

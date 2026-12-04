@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\DB;
  * per table: its columns and types, which columns are NOT NULL without a default,
  * the allowed values of CHECK (col = ANY(ARRAY[...])) enum constraints, and FK targets.
  *
- * Clear with `php artisan cache:forget api_schema_v3` after a migration.
+ * Clear with `php artisan cache:forget api_schema_v2` after a migration.
  */
 class SchemaCache
 {
@@ -22,13 +22,13 @@ class SchemaCache
             return self::$schema;
         }
 
-        return self::$schema = Cache::remember('api_schema_v3', 600, fn () => self::load());
+        return self::$schema = Cache::remember('api_schema_v2', 600, fn () => self::load());
     }
 
     public static function flush(): void
     {
         self::$schema = null;
-        Cache::forget('api_schema_v3');
+        Cache::forget('api_schema_v2');
     }
 
     private static function load(): array
@@ -75,18 +75,6 @@ class SchemaCache
             $tables[$f->table_name]['fks'][$f->column_name] = $f->target;
         }
 
-        // who points at each table (for delete protection): child table, column, ON DELETE rule
-        $refs = DB::select("
-            select c.confrelid::regclass::text as parent, c.conrelid::regclass::text as child,
-                   a.attname as column_name, c.confdeltype as rule
-            from pg_constraint c
-            join pg_attribute a on a.attrelid = c.conrelid and a.attnum = c.conkey[1]
-            where c.contype = 'f' and c.connamespace = current_schema()::regnamespace
-        ");
-        foreach ($refs as $r) {
-            $tables[$r->parent]['referencedBy'][] = ['table' => $r->child, 'column' => $r->column_name, 'rule' => $r->rule];
-        }
-
         return $tables;
     }
 
@@ -125,12 +113,6 @@ class SchemaCache
     public static function fkTarget(string $table, string $column): ?string
     {
         return self::get()[$table]['fks'][$column] ?? null;
-    }
-
-    /** @return array<int, array{table:string,column:string,rule:string}> FKs pointing at this table */
-    public static function referencedBy(string $table): array
-    {
-        return self::get()[$table]['referencedBy'] ?? [];
     }
 
     /** @return string[] NOT NULL columns without a DB default (excluding id/timestamps) */

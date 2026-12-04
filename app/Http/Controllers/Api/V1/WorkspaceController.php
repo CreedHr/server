@@ -9,6 +9,7 @@ use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -34,20 +35,6 @@ class WorkspaceController extends Controller
     private function tenant(Builder $q, ApiContext $ctx, string $a = 't'): Builder
     {
         return $ctx->isSuperAdmin() ? $q : $q->whereIn("{$a}.created_by", $ctx->companyUserIds);
-    }
-
-    /** Employees clock in/out only when their Employee role holds clock-in-out. */
-    private function assertCanClock(ApiContext $ctx): void
-    {
-        if ($ctx->isEmployee() && ! $ctx->can(\App\Api\PermissionMap::CLOCK)) {
-            throw new HttpException(403, 'Your role does not allow clocking in or out.');
-        }
-    }
-
-    /** Can the caller read this module (role permissions, plan)? Used to filter calendar events. */
-    private function canRead(ApiContext $ctx, string $module): bool
-    {
-        return \App\Api\ModuleEngine::make($ctx, $module)->allows('read');
     }
 
     // ------------------------------------------------------------------ dashboard
@@ -111,8 +98,166 @@ class WorkspaceController extends Controller
             $buckets[$key]++;
         }
 
+        // ---- widgets: birthdays in the next 30 days, colleagues on leave today, published announcements
+        $birthdays = [];
+        $people = (clone $employees)->leftJoin('departments as d', 'd.id', '=', 't.department_id')
+            ->whereNotNull('t.date_of_birth')
+            ->get(['t.id', 'u.name', 'u.avatar', 't.date_of_birth', 'd.name as department']);
+        foreach ($people as $p) {
+            $next = Carbon::parse($p->date_of_birth)->year((int) now()->year)->startOfDay();
+            if ($next->lt(now()->startOfDay())) {
+                $next = $next->addYear();
+            }
+            $days = (int) now()->startOfDay()->diffInDays($next);
+            if ($days <= 30) {
+                $birthdays[] = [
+                    'id' => (string) $p->id,
+                    'name' => (string) $p->name,
+                    'avatar' => $p->avatar,
+                    'department' => $p->department,
+                    'date' => $next->toDateString(),
+                    'label' => $days === 0 ? 'Today' : $next->format('M j'),
+                    'daysAway' => $days,
+                    'isToday' => $days === 0,
+                ];
+            }
+        }
+        usort($birthdays, fn ($a, $b) => $a['daysAway'] <=> $b['daysAway']);
+
+        // work anniversaries in the next 30 days (1 year or more)
+        $anniversaries = [];
+        $tenured = (clone $employees)->whereNotNull('t.date_of_joining')
+            ->get(['t.id', 'u.name', 'u.avatar', 't.date_of_joining']);
+        foreach ($tenured as $p) {
+            $joined = Carbon::parse($p->date_of_joining);
+            $next = $joined->copy()->year((int) now()->year)->startOfDay();
+            if ($next->lt(now()->startOfDay())) {
+                $next = $next->addYear();
+            }
+            $years = $next->year - $joined->year;
+            $days = (int) now()->startOfDay()->diffInDays($next);
+            if ($years >= 1 && $days <= 30) {
+                $anniversaries[] = [
+                    'id' => (string) $p->id,
+                    'name' => (string) $p->name,
+                    'avatar' => $p->avatar,
+                    'kind' => 'anniversary',
+                    'date' => $next->toDateString(),
+                    'label' => $days === 0 ? 'Today' : $next->format('M j'),
+                    'years' => $years,
+                    'daysAway' => $days,
+                    'isToday' => $days === 0,
+                ];
+            }
+        }
+        usort($anniversaries, fn ($a, $b) => $a['daysAway'] <=> $b['daysAway']);
+
+        $colleaguesOnLeave = DB::table('leave_applications as l')
+            ->join('users as u', 'u.id', '=', 'l.employee_id')
+            ->leftJoin('leave_types as lt', 'lt.id', '=', 'l.leave_type_id')
+            ->leftJoin('employees as e', 'e.user_id', '=', 'l.employee_id')
+            ->whereIn('l.employee_id', $userIds)->where('l.status', 'approved')
+            ->where('l.start_date', '<=', $today)->where('l.end_date', '>=', $today)
+            ->orderBy('l.end_date')
+            ->get(['l.employee_id', 'u.name', 'u.avatar', 'lt.name as type', 'l.end_date', 'l.total_days', 'e.department_id'])
+            ->map(fn ($r) => [
+                'id' => (string) $r->employee_id,
+                'name' => (string) $r->name,
+                'avatar' => $r->avatar,
+                'type' => $r->type ?? 'Leave',
+                'until' => Carbon::parse($r->end_date)->format('M j'),
+                'isToday' => Carbon::parse($r->end_date)->isToday(),
+            ])->values();
+
+        $announcementQuery = DB::table('announcements as a')
+            ->whereIn('a.created_by', $ctx->companyUserIds)
+            ->where('a.start_date', '<=', $today)
+            ->where(fn ($w) => $w->whereNull('a.end_date')->orWhere('a.end_date', '>=', $today));
+        $ownEmployee = DB::table('employees')->where('user_id', $ctx->user->id)->first();
+        if ($ownEmployee) {
+            $deptId = $ownEmployee->department_id;
+            $branchId = $ownEmployee->branch_id;
+            $announcementQuery->where(function ($w) use ($deptId, $branchId) {
+                $w->where('a.is_company_wide', true)
+                    ->orWhereExists(fn ($x) => $x->from('announcement_department as ad')->whereColumn('ad.announcement_id', 'a.id')->where('ad.department_id', $deptId))
+                    ->orWhereExists(fn ($x) => $x->from('announcement_branch as ab')->whereColumn('ab.announcement_id', 'a.id')->where('ab.branch_id', $branchId));
+            });
+        }
+        $publishedIds = (clone $announcementQuery)->pluck('a.id');
+        $announcements = $announcementQuery->orderByDesc('a.is_high_priority')->orderByDesc('a.start_date')
+            ->limit(4)
+            ->get(['a.id', 'a.title', 'a.category', 'a.description', 'a.content', 'a.start_date', 'a.is_high_priority'])
+            ->map(fn ($a) => [
+                'id' => (string) $a->id,
+                'title' => (string) $a->title,
+                'category' => (string) $a->category,
+                'excerpt' => Str::limit((string) ($a->description ?: $a->content), 110),
+                'date' => Carbon::parse($a->start_date)->format('M j'),
+                'priority' => (bool) $a->is_high_priority,
+            ]);
+        $unreadAnnouncements = max(0, $publishedIds->count() - DB::table('announcement_views')
+            ->where('employee_id', $ctx->user->id)->whereIn('announcement_id', $publishedIds)
+            ->distinct()->count('announcement_id'));
+
+        // everything the approver acts on: leave, WFH and regularisations still pending
+        $pendingApprovals = 0;
+        foreach (['leave_applications', 'wfh_application', 'attendance_regularizations'] as $table) {
+            $pendingApprovals += DB::table($table)->whereIn('employee_id', $userIds)->where('status', 'pending')->count();
+        }
+        $myPendingLeaves = 0;
+        foreach (['leave_applications', 'wfh_application', 'attendance_regularizations'] as $table) {
+            $myPendingLeaves += DB::table($table)->where('employee_id', $ctx->user->id)->where('status', 'pending')->count();
+        }
+
+        // Employees only ever see their own numbers: no company headcount, pulse, charts or
+        // colleagues' leave. Birthdays/anniversaries and announcements stay (company-wide by nature).
+        if ($ctx->isEmployee()) {
+            $uid = $ctx->user->id;
+            $monthStart = now()->startOfMonth()->toDateString();
+            $mine = DB::table('attendance_records')->where('employee_id', $uid)->whereBetween('date', [$monthStart, $today]);
+            $present = (clone $mine)->whereIn('status', ['present', 'wfh', 'half_day'])->count();
+            $myLate = (clone $mine)->where('is_late', true)->count();
+            $myLeave = (clone $mine)->where('status', 'on_leave')->count();
+            $workdays = 0;
+            for ($d = now()->startOfMonth(); $d->lte(now()); $d->addDay()) {
+                $workdays += $d->isWeekend() ? 0 : 1;
+            }
+            $myAbsent = max(0, $workdays - $present - $myLeave);
+
+            return response()->json([
+                'pulse' => [
+                    'rate' => $workdays > 0 ? round(min(100, $present / $workdays * 100), 1) : 0.0,
+                    'checkedIn' => $present, 'total' => $workdays, 'late' => $myLate, 'onLeave' => $myLeave, 'absent' => $myAbsent,
+                ],
+                'birthdays' => $birthdays,
+                'anniversaries' => $anniversaries,
+                'onLeaveToday' => [],
+                'announcements' => $announcements,
+                'unreadAnnouncements' => $unreadAnnouncements,
+                'pendingApprovals' => 0,
+                'myPendingLeaves' => $myPendingLeaves,
+                'kpis' => [
+                    ['label' => 'Days present', 'value' => (string) $present, 'delta' => "of {$workdays} working days", 'tone' => 'up', 'note' => 'this month', 'icon' => 'check'],
+                    ['label' => 'Late arrivals', 'value' => (string) $myLate, 'delta' => 'this month', 'tone' => $myLate ? 'down' : 'up', 'note' => 'this month', 'icon' => 'clock'],
+                    ['label' => 'Leave days', 'value' => (string) $myLeave, 'delta' => 'this month', 'tone' => 'down', 'note' => 'approved leave', 'icon' => 'leave'],
+                    ['label' => 'Pending requests', 'value' => (string) $myPendingLeaves, 'delta' => 'awaiting approval', 'tone' => 'up', 'note' => 'leave, WFH, regularisation', 'icon' => 'briefcase'],
+                ],
+                'growth' => ['labels' => [], 'data' => []],
+                'departments' => ['labels' => [], 'data' => []],
+                'tenure' => ['labels' => [], 'exits' => []],
+                'leaveBalance' => $this->leaveBalanceFor($uid),
+            ]);
+        }
+
         return response()->json([
             'pulse' => compact('rate', 'checkedIn', 'total', 'late', 'onLeave', 'absent'),
+            'birthdays' => $birthdays,
+            'anniversaries' => $anniversaries,
+            'onLeaveToday' => $colleaguesOnLeave,
+            'announcements' => $announcements,
+            'unreadAnnouncements' => $unreadAnnouncements,
+            'pendingApprovals' => $pendingApprovals,
+            'myPendingLeaves' => $myPendingLeaves,
             'kpis' => [
                 ['label' => 'Total employees', 'value' => (string) $total, 'delta' => sprintf('%+.1f%% vs last month', $growthPct), 'tone' => $growthPct >= 0 ? 'up' : 'down', 'note' => 'vs last month', 'icon' => 'users'],
                 ['label' => 'Present today', 'value' => (string) $checkedIn, 'delta' => "{$rate}% rate", 'tone' => 'up', 'note' => 'check-in rate', 'icon' => 'check'],
@@ -122,11 +267,21 @@ class WorkspaceController extends Controller
             'growth' => ['labels' => $labels, 'data' => $growth],
             'departments' => ['labels' => $departments->pluck('name'), 'data' => $departments->pluck('c')->map(fn ($c) => (int) $c)],
             'tenure' => ['labels' => array_keys($buckets), 'exits' => array_values($buckets)],
-            'leaveBalance' => DB::table('leave_balances as b')->join('leave_types as lt', 'lt.id', '=', 'b.leave_type_id')
-                ->where('b.employee_id', $ctx->user->id)->where('b.year', (int) date('Y'))
-                ->get(['lt.name as type', 'b.remaining_days as left', 'b.allocated_days as total'])
-                ->map(fn ($r) => ['type' => $r->type, 'left' => (float) $r->left, 'total' => (float) $r->total]),
+            'leaveBalance' => $this->leaveBalanceFor($ctx->user->id),
         ]);
+    }
+
+    private function leaveBalanceFor(int $userId)
+    {
+        return DB::table('leave_balances as b')->join('leave_types as lt', 'lt.id', '=', 'b.leave_type_id')
+            ->where('b.employee_id', $userId)->where('b.year', (int) date('Y'))
+            ->get(['lt.name as type', 'b.remaining_days as left', 'b.allocated_days as total', 'b.used_days as used'])
+            ->map(fn ($r) => [
+                'type' => $r->type,
+                'left' => (float) $r->left,
+                'used' => (float) $r->used,
+                'total' => (float) $r->total,
+            ]);
     }
 
     // ------------------------------------------------------------------ attendance
@@ -148,7 +303,19 @@ class WorkspaceController extends Controller
                 'grace' => (int) $shift->grace_period,
             ] : null,
             'branch' => $branch,
+            // company owners / super admins have no employee profile and never clock in
+            'canClock' => self::hasEmployeeProfile($user),
         ]);
+    }
+
+    private static function hasEmployeeProfile($user): bool
+    {
+        if (in_array($user->type, ['superadmin', 'super admin', 'company'], true)) {
+            return false;
+        }
+
+        // employees always clock in; HR / managers / custom roles only when they also have an employee profile
+        return $user->type === 'employee' || DB::table('employees')->where('user_id', $user->id)->exists();
     }
 
     public function clockIn(Request $request): JsonResponse
@@ -162,8 +329,10 @@ class WorkspaceController extends Controller
         if ($ctx->isSuperAdmin()) {
             throw new HttpException(403, 'Super admins do not record attendance.');
         }
-        $this->assertCanClock($ctx);
         $user = $request->user();
+        if (! self::hasEmployeeProfile($user)) {
+            throw new HttpException(403, 'Attendance is recorded for employees only.');
+        }
         $today = now()->toDateString();
         $existing = DB::table('attendance_records')->where('employee_id', $user->id)->where('date', $today)->first();
         if ($existing && $existing->clock_in) {
@@ -211,7 +380,6 @@ class WorkspaceController extends Controller
             'longitude' => 'nullable|numeric|between:-180,180',
             'location' => 'nullable|string|max:500',
         ]);
-        $this->assertCanClock($this->ctx($request));
         $user = $request->user();
         $record = DB::table('attendance_records')->where('employee_id', $user->id)->where('date', now()->toDateString())->first();
         if (! $record || ! $record->clock_in) {
@@ -249,20 +417,163 @@ class WorkspaceController extends Controller
             'date' => substr($r->date, 0, 10),
             'checkIn' => $r->clock_in ? substr($r->clock_in, 0, 5) : null,
             'checkOut' => $r->clock_out ? substr($r->clock_out, 0, 5) : null,
+            // absolute timestamps so a phone in another timezone still counts the right hours
+            'checkInAt' => $r->clock_in ? Carbon::parse(substr($r->date, 0, 10) . ' ' . $r->clock_in)->toIso8601String() : null,
+            'checkOutAt' => $r->clock_out ? Carbon::parse(substr($r->date, 0, 10) . ' ' . $r->clock_out)->toIso8601String() : null,
             'hours' => $r->total_hours !== null ? (float) $r->total_hours : 0,
             'late' => (bool) $r->is_late,
             'status' => ucwords(str_replace('_', ' ', (string) $r->status)),
+            // where the employee actually clocked in/out (captured by the mobile app)
+            'checkInLocation' => $r->clock_in_location ?? null,
+            'checkOutLocation' => $r->clock_out_location ?? null,
+            'latitude' => $r->clock_in_latitude !== null ? (float) $r->clock_in_latitude : ($r->clock_out_latitude !== null ? (float) $r->clock_out_latitude : null),
+            'longitude' => $r->clock_in_longitude !== null ? (float) $r->clock_in_longitude : ($r->clock_out_longitude !== null ? (float) $r->clock_out_longitude : null),
         ];
     }
 
-    // ------------------------------------------------------------------ plans
+    // ------------------------------------------------------------------ pay
 
-    private function onPaidPlan(object $company): bool
+    /**
+     * The caller's own salary: monthly structure, annualised breakup and latest payslip.
+     * Reads the real employee_salaries row (+ salary_components) and falls back to the most
+     * recent payroll entry so the numbers always match payroll.
+     *
+     *   GET /pay/summary
+     */
+    public function paySummary(Request $request): JsonResponse
     {
-        $plan = $company->plan_id ? DB::table('plans')->find($company->plan_id) : null;
+        $user = $request->user();
+        $salary = DB::table('employee_salaries')->where('employee_id', $user->id)
+            ->where('is_active', true)->orderByDesc('id')->first();
+        $entry = DB::table('payroll_entries')->where('employee_id', $user->id)->orderByDesc('id')->first();
+        $payslip = DB::table('payslips')->where('employee_id', $user->id)->orderByDesc('id')->first();
 
-        return $plan && ! \App\Api\Billing::isFree($plan) && $company->is_trial !== 'on' && ! \App\Api\Billing::expired($company);
+        $basic = $salary ? (float) $salary->basic_salary : 0.0;
+
+        // employee_salaries.components may hold ids, id→amount maps or component objects
+        $rawComponents = $salary && $salary->components ? json_decode((string) $salary->components, true) : [];
+        $ids = [];
+        $overrides = [];
+        foreach ((array) $rawComponents as $key => $value) {
+            if (is_array($value)) {
+                $id = $value['id'] ?? (is_numeric($key) ? $key : null);
+                if ($id !== null) {
+                    $ids[] = (int) $id;
+                    if (isset($value['amount'])) {
+                        $overrides[(int) $id] = (float) $value['amount'];
+                    }
+                }
+            } elseif (is_numeric($value)) {
+                $ids[] = (int) $value;
+            } elseif (is_numeric($key)) {
+                $ids[] = (int) $key;
+                $overrides[(int) $key] = is_numeric($value) ? (float) $value : 0.0;
+            }
+        }
+        $ids = array_values(array_unique($ids));
+
+        $components = $ids ? DB::table('salary_components')->whereIn('id', $ids)->where('status', 'active')->get() : collect();
+        $amountOf = function ($row) use ($basic, $overrides): float {
+            if (isset($overrides[$row->id])) {
+                return round($overrides[$row->id], 2);
+            }
+            return $row->calculation_type === 'percentage'
+                ? round($basic * (float) $row->percentage_of_basic / 100, 2)
+                : round((float) $row->default_amount, 2);
+        };
+
+        $earnings = [];
+        $deductions = [];
+        $perks = 0.0;
+        $taxable = 0.0;
+        foreach ($components as $row) {
+            $amount = $amountOf($row);
+            if ($row->type === 'deduction') {
+                $deductions[] = ['name' => (string) $row->name, 'amount' => $amount, 'annual' => round($amount * 12, 2)];
+            } else {
+                $earnings[] = ['name' => (string) $row->name, 'amount' => $amount, 'annual' => round($amount * 12, 2)];
+                if ($row->is_taxable) {
+                    $taxable += $amount;
+                } else {
+                    $perks += $amount;
+                }
+            }
+        }
+        usort($earnings, fn ($a, $b) => $b['amount'] <=> $a['amount']);
+
+        // no structure but a processed payroll entry: reuse the stored earnings breakdown
+        if (empty($earnings) && $entry && $entry->earnings_breakdown) {
+            $stored = json_decode((string) $entry->earnings_breakdown, true) ?: [];
+            foreach ($stored as $name => $value) {
+                $amount = (float) $value;
+                if ($name === 'Basic Salary' || (float) $basic > 0 && $amount === (float) $basic) {
+                    continue;
+                }
+                $earnings[] = ['name' => (string) $name, 'amount' => $amount, 'annual' => round($amount * 12, 2)];
+                $taxable += $amount;
+            }
+            usort($earnings, fn ($a, $b) => $b['amount'] <=> $a['amount']);
+        }
+        if ($basic <= 0 && $entry) {
+            $basic = (float) $entry->basic_salary;
+        }
+
+        $bonus = $entry ? round((float) $entry->overtime_amount, 2) : 0.0;
+        $regular = round($basic + $taxable, 2);
+        $grossMonthly = round($regular + $perks + $bonus, 2);
+        $deductionsMonthly = round(array_sum(array_column($deductions, 'amount')), 2);
+        $netMonthly = round($grossMonthly - $deductionsMonthly, 2);
+
+        $breakdown = [];
+        if ($grossMonthly > 0) {
+            $rows = array_merge([['name' => 'Basic', 'amount' => round($basic, 2), 'annual' => round($basic * 12, 2)]], $earnings);
+            $annualTotal = array_sum(array_column($rows, 'annual')) ?: 1;
+            foreach ($rows as $row) {
+                $row['percent'] = round($row['annual'] / $annualTotal * 100, 1);
+                $breakdown[] = $row;
+            }
+            if ($perks > 0) {
+                $breakdown[] = [
+                    'name' => 'Perks',
+                    'amount' => round($perks, 2),
+                    'annual' => round($perks * 12, 2),
+                    'percent' => round($perks * 12 / $annualTotal * 100, 1),
+                ];
+            }
+        }
+
+        return response()->json([
+            'currency' => 'INR',
+            'hasSalary' => $grossMonthly > 0,
+            'monthly' => [
+                'basic' => round($basic, 2),
+                'regular' => $regular,
+                'bonus' => $bonus,
+                'perks' => round($perks, 2),
+                'others' => 0.0,
+                'gross' => $grossMonthly,
+                'deductions' => $deductionsMonthly,
+                'net' => $netMonthly,
+            ],
+            'annual' => [
+                'gross' => round($grossMonthly * 12, 2),
+                'deductions' => round($deductionsMonthly * 12, 2),
+                'net' => round($netMonthly * 12, 2),
+            ],
+            'breakdown' => $breakdown,
+            'deductions' => $deductions,
+            'latestPayslip' => $payslip ? [
+                'id' => (string) $payslip->id,
+                'number' => (string) $payslip->payslip_number,
+                'period' => Carbon::parse($payslip->pay_period_start)->format('M Y'),
+                'from' => Carbon::parse($payslip->pay_period_start)->format('M j'),
+                'to' => Carbon::parse($payslip->pay_period_end)->format('M j'),
+                'status' => ucfirst((string) $payslip->status),
+            ] : null,
+        ]);
     }
+
+    // ------------------------------------------------------------------ plans
 
     public function plans(Request $request): JsonResponse
     {
@@ -290,15 +601,13 @@ class WorkspaceController extends Controller
                 'expires' => $company->plan_expire_date,
                 'usage' => [
                     'employees' => DB::table('employees')->whereIn('created_by', $ctx->companyUserIds)->count(),
-                    'seats' => \App\Api\Billing::seatCount($ctx->companyId),
+                    'seats' => DB::table('users')->where('created_by', $ctx->companyId)->where('type', '!=', 'employee')->count(),
                     'storage' => round((float) DB::table('media')->whereIn('created_by', $ctx->companyUserIds)->sum('size') / 1073741824, 2),
                 ],
                 'pendingRequest' => DB::table('plan_requests')->where('user_id', $ctx->companyId)->where('status', 'pending')->value('plan_id'),
                 'trialUsed' => $company->is_trial === 'on' || $company->is_trial === '1' || (bool) $company->trial_expire_date,
                 'trialEnds' => $company->trial_expire_date,
-                // QA M1-B8: no trial offer once a paid, unexpired plan is active
-                'canTrial' => $ctx->tier === 'company' && ! $this->onPaidPlan($company),
-                'expired' => \App\Api\Billing::expired($company),
+                'canTrial' => $ctx->tier === 'company',
             ];
         }
 
@@ -356,28 +665,20 @@ class WorkspaceController extends Controller
         $month = preg_match('/^\d{4}-\d{2}$/', (string) $request->query('month')) ? $request->query('month') : now()->format('Y-m');
         $start = Carbon::parse("{$month}-01")->startOfMonth()->subDays(7)->toDateString();
         $end = Carbon::parse("{$month}-01")->endOfMonth()->addDays(7)->toDateString();
-        $emp = $ctx->isEmployee();
-        if ($emp && ! $ctx->can(\App\Api\PermissionMap::PAGES['calendar'])) {
-            throw new HttpException(403, 'Your role does not include the calendar.');
-        }
-        // employees: each kind of event follows the Employee role (module read permission);
-        // own rows only unless the role reads company-wide (manage-any-x)
-        $show = fn (string $module) => ! $emp || $this->canRead($ctx, $module);
-        $wide = fn (string $module) => \App\Api\ModuleEngine::make($ctx, $module)->employeeWide();
-        $self = fn (Builder $q, string $col) => $emp && ! $wide('leave') ? $q->where($col, $ctx->user->id) : $q;
+        $self = fn (Builder $q, string $col) => $ctx->isEmployee() ? $q->where($col, $ctx->user->id) : $q;
         $events = [];
 
-        foreach ($show('holidays') ? $this->tenant(DB::table('holidays as t'), $ctx)->whereBetween('t.start_date', [$start, $end])->get() : [] as $h) {
+        foreach ($this->tenant(DB::table('holidays as t'), $ctx)->whereBetween('t.start_date', [$start, $end])->get() as $h) {
             $events[] = ['date' => $h->start_date, 'title' => $h->name, 'kind' => 'holiday', 'meta' => (string) $h->category];
         }
-        $leave = ! $show('leave') ? [] : $self($this->tenant(DB::table('leave_applications as t'), $ctx), 't.employee_id')
+        $leave = $self($this->tenant(DB::table('leave_applications as t'), $ctx), 't.employee_id')
             ->join('users as u', 'u.id', '=', 't.employee_id')->leftJoin('leave_types as lt', 'lt.id', '=', 't.leave_type_id')
             ->where('t.start_date', '<=', $end)->where('t.end_date', '>=', $start)->whereIn('t.status', ['approved', 'pending'])
             ->get(['t.start_date', 'u.name', 'lt.name as type', 't.total_days', 't.status']);
         foreach ($leave as $l) {
             $events[] = ['date' => $l->start_date, 'title' => "{$l->name} · {$l->type}", 'kind' => 'leave', 'meta' => "{$l->total_days} day(s) · {$l->status}"];
         }
-        if (! $emp || $this->canRead($ctx, 'interviews')) {
+        if (! $ctx->isEmployee()) {
             $interviews = $this->tenant(DB::table('interviews as t'), $ctx)->leftJoin('candidates as c', 'c.id', '=', 't.candidate_id')
                 ->whereBetween('t.scheduled_date', [$start, $end])->whereNull('t.deleted_at')
                 ->get(['t.scheduled_date', 't.scheduled_time', 'c.first_name', 'c.last_name', 't.round_name']);
@@ -385,37 +686,15 @@ class WorkspaceController extends Controller
                 $events[] = ['date' => $i->scheduled_date, 'title' => trim("{$i->first_name} {$i->last_name}"), 'kind' => 'interview', 'meta' => trim(substr((string) $i->scheduled_time, 0, 5) . ' ' . $i->round_name)];
             }
         }
-        $sessions = ! $show('trainingSessions') ? [] : $this->tenant(DB::table('training_sessions as t'), $ctx)->leftJoin('training_programs as p', 'p.id', '=', 't.training_program_id')
+        $sessions = $this->tenant(DB::table('training_sessions as t'), $ctx)->leftJoin('training_programs as p', 'p.id', '=', 't.training_program_id')
             ->whereBetween(DB::raw('t.start_date::date'), [$start, $end])->get(['t.start_date', 'p.name', 't.location']);
         foreach ($sessions as $s) {
             $events[] = ['date' => substr($s->start_date, 0, 10), 'title' => (string) $s->name, 'kind' => 'training', 'meta' => (string) $s->location];
         }
-        // QA M11-W4: recurring meetings appear on every occurrence; QA M11-W11: employees see only their meetings
-        $meetings = $this->tenant(DB::table('meetings as t'), $ctx)->where('t.meeting_date', '<=', $end)
-            ->where(fn ($w) => $w->where('t.meeting_date', '>=', $start)
-                ->orWhere(fn ($r) => $r->whereIn('t.recurrence', ['Daily', 'Weekly', 'Monthly'])
-                    ->where(fn ($u) => $u->whereNull('t.recurrence_end_date')->orWhere('t.recurrence_end_date', '>=', $start))));
-        if ($emp && ! $show('meetings')) {
-            $meetings->whereRaw('false');
-        } elseif ($emp && ! $wide('meetings')) {
-            $uid = (int) $ctx->user->id;
-            $meetings->where(fn ($w) => $w->where('t.organizer_id', $uid)
-                ->orWhereExists(fn ($x) => $x->from('meeting_attendees as a')->whereColumn('a.meeting_id', 't.id')->where('a.user_id', $uid)));
-        }
-        foreach ($meetings->get(['t.meeting_date', 't.title', 't.start_time', 't.recurrence', 't.recurrence_end_date']) as $m) {
-            $meta = substr((string) $m->start_time, 0, 5);
-            $step = ['Daily' => '+1 day', 'Weekly' => '+1 week', 'Monthly' => '+1 month'][$m->recurrence] ?? null;
-            $until = min($end, $m->recurrence_end_date ? substr((string) $m->recurrence_end_date, 0, 10) : $end);
-            $day = Carbon::parse($m->meeting_date);
-            for ($i = 0; $i < 400 && $day->toDateString() <= ($step ? $until : $end); $i++) {
-                if ($day->toDateString() >= $start) {
-                    $events[] = ['date' => $day->toDateString(), 'title' => $m->title, 'kind' => 'meeting', 'meta' => $meta . ($step ? ' · ' . strtolower($m->recurrence) : '')];
-                }
-                if (! $step) {
-                    break;
-                }
-                $day = $day->modify($step);
-            }
+        $meetings = $this->tenant(DB::table('meetings as t'), $ctx)->whereBetween('t.meeting_date', [$start, $end])
+            ->get(['t.meeting_date', 't.title', 't.start_time']);
+        foreach ($meetings as $m) {
+            $events[] = ['date' => $m->meeting_date, 'title' => $m->title, 'kind' => 'meeting', 'meta' => substr((string) $m->start_time, 0, 5)];
         }
 
         usort($events, fn ($a, $b) => strcmp($a['date'], $b['date']));

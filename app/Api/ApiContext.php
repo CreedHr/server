@@ -60,13 +60,26 @@ class ApiContext
     /** The user's real role label (e.g. "Manager", "HR", "Accountant") for display. */
     public function roleLabel(): string
     {
-        if ($this->tier === 'superadmin' || $this->tier === 'company') {
-            return $this->spaRole(); // QA M1-B10: "Company Admin", not the spatie role label "Company"
+        // tier labels are authoritative for the built-in accounts; only custom roles and
+        // staff roles carry a meaningful row in model_has_roles
+        if ($this->tier === 'superadmin') {
+            return 'Super Admin';
         }
+        if ($this->tier === 'company') {
+            return 'Company Admin';
+        }
+
         $role = DB::table('model_has_roles as m')->join('roles as r', 'r.id', '=', 'm.role_id')
             ->where('m.model_id', $this->user->id)->where('m.model_type', 'like', '%User')->first(['r.label', 'r.name']);
 
-        return $role ? ($role->label ?: ucwords(str_replace(['-', '_'], ' ', $role->name))) : $this->spaRole();
+        if (! $role) {
+            return $this->tier === 'employee' ? 'Employee' : $this->spaRole();
+        }
+        if (in_array($role->name, ['company', 'superadmin'], true)) {
+            return $this->spaRole();
+        }
+
+        return $role->label ?: ucwords(str_replace(['-', '_'], ' ', $role->name));
     }
 
     /** @var array<string, true>|null */
@@ -79,7 +92,8 @@ class ApiContext
             return true;
         }
         if ($this->permissionNames === null) {
-            // one query for the names (via roles + direct); getAllPermissions() hydrated ~500 models onto the user per request
+            // One query for the names (via roles + direct); getAllPermissions() hydrated every
+            // permission model onto the user on each request.
             $uid = $this->user->id;
             $viaRoles = DB::table('model_has_roles as m')->join('role_has_permissions as rp', 'rp.role_id', '=', 'm.role_id')
                 ->join('permissions as p', 'p.id', '=', 'rp.permission_id')

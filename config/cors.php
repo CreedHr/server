@@ -17,7 +17,11 @@ return [
         'http://localhost:5199,http://127.0.0.1:5199,http://localhost:5173,http://127.0.0.1:5173'
     ))))),
 
-    'allowed_origins_patterns' => [],
+    // Native apps send no Origin; this only opens the local dev ports used by the web builds
+    // of the SPA and the Expo app (localhost:8081/8082/19006, any local port).
+    'allowed_origins_patterns' => [
+        '#^http://(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$#',
+    ],
 
     'allowed_headers' => ['*'],
 

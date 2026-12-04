@@ -17,10 +17,8 @@ use Spatie\Permission\Models\Role;
  *   title, table, fields, status        – required
  *   actions      – subset of read/create/update/delete the module supports (default: all)
  *   platform     – true for super-admin modules; `tenantActions` lists what company users may do
- *   employee / selfService – documentation only since the employee-role change (2026-11-24):
- *                  what employees may do comes from the company's Employee role permissions
- *                  (PermissionMap::forEmployee); the migration 2026_11_24_000001 seeded the
- *                  role so that 'hidden' modules stay off and selfService modules stay writable
+ *   employee     – 'hidden' hides the module from employee-tier users
+ *   selfService  – employees may create (and edit/delete their own) rows
  *   self         – column linking a row to its employee (default employee_id when it FKs users)
  *   scope        – 'tenant' (default), 'global', or Closure($query, ModuleEngine)
  *   join         – Closure($query, ModuleEngine) adding joins (aliases other than `t`)
@@ -69,10 +67,12 @@ class ModuleRegistry
             'title' => $title,
             'table' => $table,
             'fields' => [
-                'name' => F::col('name'),
+                'name' => SchemaCache::hasColumn($table, 'name') ? F::col('name') : F::none(),
                 'code' => SchemaCache::hasColumn($table, 'code') ? F::col('code') : F::none(),
                 'description' => F::col(SchemaCache::hasColumn($table, 'description') ? 'description' : 'notes'),
             ],
+            // reference data must not repeat inside one tenant
+            'unique' => SchemaCache::hasColumn($table, 'name') ? [['name']] : [],
             'status' => $status,
         ], $overrides);
     }
@@ -128,15 +128,13 @@ class ModuleRegistry
                     $plan = DB::table('plans')->where('is_default', true)->first();
                     if ($plan) {
                         $user->plan_id = $plan->id;
-                        $user->plan_expire_date = Billing::expiryFor($plan, false);
+                        $user->plan_expire_date = $plan->duration === 'yearly' ? now()->addYear() : now()->addMonth();
                         $user->plan_is_active = 1;
                     }
                 }
                 $user->save();
                 if ($type === 'company') {
                     defaultRoleAndSetting($user);
-                } elseif ($type === 'employee' && ($role = CompanyFeatures::employeeRole($e->ctx->companyId))) {
-                    $user->assignRole($role); // the company's own Employee role
                 } elseif ($role = Role::where('name', $type)->first()) {
                     $user->assignRole($role);
                 }
@@ -165,8 +163,7 @@ class ModuleRegistry
                 if ($type !== 'superadmin' && ($type !== 'company' || $e->ctx->isSuperAdmin())) {
                     $row['type'] = $type;
                     $model = User::find($id);
-                    $role = $type === 'employee' ? CompanyFeatures::employeeRole($e->ctx->companyId) : Role::where('name', $type)->first();
-                    if ($model && $role) {
+                    if ($model && ($role = Role::where('name', $type)->first())) {
                         $model->syncRoles([$role]);
                     }
                 }
@@ -187,7 +184,9 @@ class ModuleRegistry
 
         $tenantUsers = function ($q, ModuleEngine $e) {
             if (! $e->ctx->isSuperAdmin()) {
-                $q->where('t.created_by', $e->ctx->companyId);
+                $companyId = $e->ctx->companyId;
+                // the owner company row itself has no created_by, so include it explicitly
+                $q->where(fn ($w) => $w->where('t.id', $companyId)->orWhere('t.created_by', $companyId));
             }
         };
 
@@ -215,7 +214,9 @@ class ModuleRegistry
                 $empRow['phone'] = $e->blank($input['phone']) ? null : (string) $input['phone'];
             }
             if (array_key_exists('employmentType', $input)) {
-                $empRow['employment_type'] = $e->blank($input['employmentType']) ? null : (string) $input['employmentType'];
+                $empRow['employment_type'] = $e->blank($input['employmentType']) ? 'Full time' : (string) $input['employmentType'];
+            } else {
+                $empRow['employment_type'] = 'Full time';
             }
             // personal, address, emergency-contact and bank details (old employee form)
             foreach (self::EMPLOYEE_COLUMNS as $key => $column) {
@@ -230,25 +231,23 @@ class ModuleRegistry
 
             if ($id === null) {
                 CompanyFeatures::assertPlanLimit($e, 'employees');
-                $userId = $userCreate('employee')($userInput + ['role' => 'Employee'], $e);
-                // QA M4-B4: codes count per company (EMP0001 for each new tenant). employee_id is unique across
-                // the whole DB, so when another tenant already holds EMP000n the code gets a company prefix.
-                $code = trim((string) ($input['employeeCode'] ?? ''));
-                if ($code !== '') {
-                    if (DB::table('employees')->whereRaw('lower(employee_id) = lower(?)', [$code])->exists()) {
-                        throw ValidationException::withMessages(['employeeCode' => "Employee code {$code} is already in use."]);
-                    }
-                } else {
-                    $next = 1 + (int) DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)
-                        ->selectRaw("max(substring(employee_id from '([0-9]+)$')::int) as n")->value('n');
-                    do {
-                        $plain = 'EMP' . str_pad((string) $next, 4, '0', STR_PAD_LEFT);
-                        $code = DB::table('employees')->where('employee_id', $plain)->exists() ? "C{$e->ctx->companyId}-{$plain}" : $plain;
-                        $next++;
-                    } while (DB::table('employees')->where('employee_id', $code)->exists());
+                $missing = [];
+                if ($e->blank($input['department'] ?? null)) {
+                    $missing['department'] = 'Department is required.';
                 }
+                if ($e->blank($input['designation'] ?? null)) {
+                    $missing['designation'] = 'Designation is required.';
+                }
+                if ($missing) {
+                    throw ValidationException::withMessages($missing);
+                }
+                $userId = $userCreate('employee')($userInput + ['role' => 'Employee'], $e);
+                $next = (int) DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)->count() + 1;
+                $prefix = 'EMP' . ($e->ctx->companyId ?? 0) . '-';
+                do {
+                    $code = $prefix . str_pad((string) $next++, 4, '0', STR_PAD_LEFT);
+                } while (DB::table('employees')->where('employee_id', $code)->exists());
                 $empRow += ['user_id' => $userId, 'employee_id' => $code];
-                $empRow['employment_type'] ??= 'Full time'; // QA M4-B3
 
                 return (int) DB::table('employees')->insertGetId($e->autofill('employees', $empRow));
             }
@@ -290,7 +289,7 @@ class ModuleRegistry
                     'email' => F::col('email'),
                     'role' => F::expr("case t.type when 'superadmin' then 'Super Admin' when 'company' then 'Company Admin' when 'hr' then 'HR' when 'manager' then 'Manager' else 'Employee' end"),
                     'phone' => F::expr('(select e.phone from employees e where e.user_id = t.id limit 1)'),
-                    'lastLogin' => F::expr('(select to_timestamp(max(s.last_activity))::date from sessions s where s.user_id = t.id)', 'date'),
+                    'lastLogin' => F::expr('coalesce(t.last_login_at::date, (select to_timestamp(max(s.last_activity))::date from sessions s where s.user_id = t.id))', 'date'),
                 ],
                 'status' => $userStatus,
                 'create' => $userCreate('employee'), 'update' => $userUpdate, 'delete' => $userDelete,
@@ -299,7 +298,7 @@ class ModuleRegistry
                 'title' => 'Staff', 'table' => 'users', 'self' => null, 'employee' => 'hidden',
                 'scope' => function ($q, ModuleEngine $e) use ($tenantUsers) {
                     $tenantUsers($q, $e);
-                    $q->whereNotIn('t.type', ['employee', 'company', 'superadmin']); // QA M3-B1: all staff-tier roles
+                    $q->whereIn('t.type', ['hr', 'manager']);
                 },
                 'fields' => [
                     'name' => F::col('name'),
@@ -556,7 +555,9 @@ class ModuleRegistry
                     'reason' => F::col('reason'),
                 ],
                 'status' => F::statusCol(),
-                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+                'lockAfterDecision' => true,
+                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e, ?int $id = null) {
+                    LeaveRules::assertRegularization($row, $id, $e);
                     if ($creating) {
                         $emp = $row['employee_id'] ?? $e->ctx->user->id;
                         $date = $row['date'] ?? now()->toDateString();
@@ -587,23 +588,27 @@ class ModuleRegistry
                     'billable' => F::none(),
                 ],
                 'status' => F::statusCol(),
+                'lockAfterDecision' => true,
             ],
             'leave' => [
                 'title' => 'Leave Applications', 'table' => 'leave_applications', 'selfService' => true,
                 'fields' => [
                     'employee' => F::user('employee_id'),
                     'type' => F::ref('leave_types', 'leave_type_id'),
+                    'dayType' => F::enum('day_type', LeaveRules::DAY_TYPES),
                     'from' => F::date('start_date'),
                     'to' => F::date('end_date'),
-                    'days' => F::num('total_days'),
+                    'startTime' => F::time('start_time'),
+                    'endTime' => F::time('end_time'),
+                    // computed from the dates and day type (weekends/holidays excluded, 0.5 for a half day)
+                    'days' => F::expr('t.total_days', 'number'),
                     'reason' => F::col('reason'),
                 ],
                 'status' => F::statusCol(),
-                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
-                    if (isset($row['start_date'], $row['end_date']) && ! isset($row['total_days'])) {
-                        $row['total_days'] = (int) ((strtotime($row['end_date']) - strtotime($row['start_date'])) / 86400) + 1;
-                    }
-                    if (isset($row['leave_type_id']) && ($creating || true)) {
+                'lockAfterDecision' => true,
+                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e, ?int $id = null) {
+                    $row = LeaveRules::deriveLeave($row, $input, $creating, $e, $id);
+                    if (isset($row['leave_type_id'])) {
                         $policy = DB::table('leave_policies')->where('leave_type_id', $row['leave_type_id'])->value('id');
                         if (! $policy) {
                             $policy = DB::table('leave_policies')->insertGetId($e->autofill('leave_policies', [
@@ -632,19 +637,13 @@ class ModuleRegistry
                 'fields' => [
                     'employee' => F::user('employee_id'),
                     'date' => F::date('start_date'),
+                    'to' => F::date('end_date'),
                     'days' => F::num('total_days'),
                     'reason' => F::col('reason'),
                 ],
                 'status' => F::statusCol(),
-                'derive' => function (array $row, array $input, bool $creating) use ($sameEndDate) {
-                    $row = $sameEndDate('start_date', 'end_date', 'days')($row, $input);
-                    if ($creating) {
-                        $row['total_days'] ??= 1;
-                        $row['reason'] ??= '';
-                    }
-
-                    return $row;
-                },
+                'lockAfterDecision' => true,
+                'derive' => fn (array $row, array $input, bool $creating, ModuleEngine $e, ?int $id = null) => LeaveRules::deriveWfh($row, $input, $creating, $e, $id),
             ],
             'leaveBalances' => [
                 'title' => 'Leave Balances', 'table' => 'leave_balances',
@@ -746,10 +745,21 @@ class ModuleRegistry
                     'name' => F::expr("trim(t.first_name || ' ' || t.last_name)"),
                     'role' => F::col('current_position'),
                     'stage' => F::expr("t.status"),
-                    'experience' => F::col('experience_years'),
+                    'experience' => F::ranged('experience_years', 0, 80, true),
                     'source' => F::ref('candidate_sources', 'source_id'),
                     'email' => F::col('email'),
                     'phone' => F::col('phone'),
+                ],
+                // the display name is computed, but the form must still capture it
+                'form' => [
+                    F::field('name', 'Full name', 'text', ['required' => 'create']),
+                    F::field('email', 'Email', 'email'),
+                    F::field('phone', 'Phone', 'text'),
+                    F::field('role', 'Current position', 'text'),
+                    F::field('experience', 'Experience (years)', 'number'),
+                    F::field('source', 'Source', 'select', ['options' => fn (ModuleEngine $e) => $e->meta()['options']['source'] ?? []]),
+                    F::field('stage', 'Stage', 'select', ['options' => fn (ModuleEngine $e) => $e->meta()['statuses']]),
+                    F::field('status', 'Status', 'select', ['options' => fn (ModuleEngine $e) => $e->meta()['statuses']]),
                 ],
                 'status' => F::statusCol(),
                 'derive' => function (array $row, array $input, bool $creating) {
@@ -815,9 +825,24 @@ class ModuleRegistry
                     'posting' => F::ref('job_postings', 'job_posting_id', 'r.title', false),
                     'appliedOn' => F::date('applied_at'),
                     'stage' => F::expr('(select s.name from pipeline_stages s where s.id = t.current_stage_id)'),
-                    'rating' => F::num('overall_score'),
+                    'rating' => F::ranged('overall_score', 0, 100),
                 ],
                 'status' => F::statusCol('status', ['Applied', 'Screening', 'Interview', 'Offer', 'Hired', 'Rejected', 'Withdrawn']),
+                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+                    if ($creating) {
+                        $row['applied_at'] ??= now()->toDateString();
+                        // default pipeline + first stage so the application is usable in the board
+                        $row['pipeline_id'] ??= DB::table('hiring_pipelines')->whereIn('created_by', $e->ctx->companyUserIds)->orderBy('id')->value('id');
+                        $row['current_stage_id'] ??= $row['pipeline_id']
+                            ? DB::table('pipeline_stages')->where('pipeline_id', $row['pipeline_id'])->orderBy('sequence_number')->value('id')
+                            : null;
+                    }
+                    if (($row['status'] ?? null) === 'Hired' && empty($row['hired_at'])) {
+                        $row['hired_at'] = now();
+                    }
+
+                    return $row;
+                },
             ],
             'pipelines' => self::ref('Pipelines', 'hiring_pipelines'),
             'campusDrives' => [
@@ -879,16 +904,23 @@ class ModuleRegistry
                     return $row;
                 },
             ],
-            'assessments' => [
+                            'assessments' => [
                 'title' => 'Assessments', 'table' => 'candidate_assessments', 'employee' => 'hidden',
                 'fields' => [
                     'candidate' => F::ref('candidates', 'candidate_id', "trim(r.first_name || ' ' || r.last_name)", false),
                     'assessment' => F::col('assessment_name'),
-                    'score' => F::col('score', 'int'),
-                    'maxScore' => F::col('max_score', 'int'),
+                    'score' => F::ranged('score', 0, 10000, true),
+                    'maxScore' => F::ranged('max_score', 1, 10000, true),
                     'takenOn' => F::date('assessment_date'),
                 ],
                 'status' => F::statusCol('pass_fail_status'),
+                'derive' => function (array $row, array $input, bool $creating) {
+                    if (isset($row['score']) && isset($row['max_score']) && $row['score'] > $row['max_score']) {
+                        throw ValidationException::withMessages(['score' => 'Score cannot exceed the maximum score.']);
+                    }
+
+                    return $row;
+                },
             ],
             'offerTemplates' => self::ref('Offer Templates', 'offer_templates', ['fields' => [
                 'name' => F::col('name'), 'designation' => F::none(), 'subject' => F::none(), 'body' => F::col('template_content'),
@@ -898,9 +930,11 @@ class ModuleRegistry
                 'fields' => [
                     'candidate' => F::ref('candidates', 'candidate_id', "trim(r.first_name || ' ' || r.last_name)", false),
                     'designation' => F::col('position'),
-                    'ctc' => F::num('salary'),
+                    'ctc' => F::ranged('salary', 0.01, 999999999),
                     'joining' => F::date('start_date'),
                     'expires' => F::date('expiration_date'),
+                    'releasedOn' => F::date('released_at'),
+                    'responseDate' => F::date('response_date'),
                 ],
                 'status' => F::statusCol('status', ['Draft', 'Pending Approval', 'Approved', 'Released', 'Accepted', 'Rejected', 'Expired']),
                 'derive' => function (array $row, array $input, bool $creating) {
@@ -951,10 +985,13 @@ class ModuleRegistry
                     'employee' => F::user('employee_id'),
                     'goal' => F::col('title'),
                     'cycle' => F::ref('goal_types', 'goal_type_id'),
-                    'progress' => F::col('progress', 'int'),
+                    'progress' => F::ranged('progress', 0, 100, true),
                     'due' => F::date('end_date'),
+                    'start' => F::date('start_date'),
+                    'description' => F::col('description'),
                 ],
                 'status' => F::statusCol('status', ['not_started', 'in_progress', 'completed']),
+                'unique' => [['employee_id', 'goal_type_id', 'title']],
                 'derive' => function (array $row, array $input, bool $creating) {
                     if ($creating) {
                         $row['start_date'] ??= now()->toDateString();
@@ -968,24 +1005,42 @@ class ModuleRegistry
                 'title' => 'Review Cycles', 'table' => 'review_cycles',
                 'fields' => [
                     'name' => F::col('name'),
-                    'frequency' => F::col('frequency'),
-                    'startDate' => F::none(),
-                    'endDate' => F::none(),
+                    'frequency' => F::enum('frequency', ['Monthly', 'Quarterly', 'Semi-Annual', 'Annual']),
+                    'startDate' => F::date('start_date'),
+                    'endDate' => F::date('end_date'),
                     'reviews' => F::expr('(select count(*) from employee_reviews r where r.review_cycle_id = t.id)', 'int'),
                     'description' => F::col('description'),
                 ],
                 'status' => F::statusCol('status', $ACTIVE),
+                'protect' => ['employee_reviews' => 'review_cycle_id'],
+                'derive' => function (array $row, array $input, bool $creating) {
+                    if (isset($row['start_date'], $row['end_date']) && $row['end_date'] < $row['start_date']) {
+                        throw ValidationException::withMessages(['endDate' => 'End date must be on or after the start date.']);
+                    }
+
+                    return $row;
+                },
             ],
             'performance' => [
                 'title' => 'Performance Reviews', 'table' => 'employee_reviews',
                 'fields' => [
                     'employee' => F::user('employee_id'),
-                    'cycle' => F::ref('review_cycles', 'review_cycle_id'),
-                    'rating' => F::num('overall_rating'),
+                    'cycle' => F::ref('review_cycles', 'review_cycle_id', 'r.name', false),
+                    'rating' => F::ranged('overall_rating', 1, 5),
                     'reviewer' => F::user('reviewer_id'),
                     'reviewDate' => F::date('review_date'),
+                    'completionDate' => F::date('completion_date'),
+                    'comments' => F::col('comments'),
                 ],
                 'status' => F::statusCol('status', ['scheduled', 'in_progress', 'completed']),
+                'unique' => [['employee_id', 'review_cycle_id']],
+                'derive' => function (array $row, array $input, bool $creating) {
+                    if (($row['status'] ?? null) === 'completed') {
+                        $row['completion_date'] ??= now()->toDateString();
+                    }
+
+                    return $row;
+                },
             ],
             'trainingTypes' => self::ref('Training Types', 'training_types'),
             'trainingPrograms' => [
@@ -993,20 +1048,26 @@ class ModuleRegistry
                 'fields' => [
                     'name' => F::col('name'),
                     'type' => F::ref('training_types', 'training_type_id'),
-                    'trainer' => F::none(),
+                    'description' => F::col('description'),
+                    'duration' => F::ranged('duration', 1, 10000, true),
+                    'cost' => F::ranged('cost', 0, 999999999),
+                    'capacity' => F::ranged('capacity', 1, 100000, true),
+                    'prerequisites' => F::col('prerequisites'),
+                    'mandatory' => F::bool('is_mandatory', ['Yes', 'No']),
+                    'selfEnrollment' => F::bool('is_self_enrollment', ['Yes', 'No']),
                     'enrolled' => F::expr('(select count(*) from employee_trainings et where et.training_program_id = t.id)', 'int'),
-                    'cost' => F::num('cost'),
                     'startDate' => F::expr('(select min(s.start_date)::date from training_sessions s where s.training_program_id = t.id)', 'date'),
                 ],
                 'status' => F::statusCol('status', ['draft', 'active', 'completed', 'cancelled']),
+                'protect' => ['training_sessions' => 'training_program_id', 'employee_trainings' => 'training_program_id'],
             ],
             'trainingSessions' => [
                 'title' => 'Training Sessions', 'table' => 'training_sessions',
                 'fields' => [
                     'program' => F::ref('training_programs', 'training_program_id'),
                     'name' => F::col('name'),
-                    'date' => F::expr('t.start_date::date', 'date'),
-                    'time' => F::expr("to_char(t.start_date, 'HH24:MI')"),
+                    'date' => F::expr('t.start_date::date', 'date', true),
+                    'time' => F::expr("to_char(t.start_date, 'HH24:MI')", null, true),
                     'venue' => F::col('location'),
                     'seats' => F::expr('(select p.capacity from training_programs p where p.id = t.training_program_id)', 'int'),
                 ],
@@ -1030,10 +1091,19 @@ class ModuleRegistry
                     'employee' => F::user('employee_id'),
                     'program' => F::ref('training_programs', 'training_program_id'),
                     'enrolledOn' => F::date('assigned_date'),
-                    'progress' => F::num('score'),
+                    'progress' => F::ranged('score', 0, 100, true),
                     'completedOn' => F::date('completion_date'),
                 ],
                 'status' => F::statusCol('status', ['assigned', 'in_progress', 'completed', 'failed']),
+                'unique' => [['employee_id', 'training_program_id']],
+                'derive' => function (array $row, array $input, bool $creating) {
+                    if (($row['status'] ?? null) === 'completed') {
+                        $row['completion_date'] ??= now()->toDateString();
+                        $row['score'] = 100;
+                    }
+
+                    return $row;
+                },
             ],
             'trainingAssessments' => [
                 'title' => 'Training Assessments', 'table' => 'employee_assessment_results', 'self' => null,
@@ -1061,37 +1131,57 @@ class ModuleRegistry
             // ================================================================ Workplace
             'meetings' => [
                 'title' => 'Meetings', 'table' => 'meetings',
+                // employees only see meetings they organise or are invited to
+                'scope' => function ($q, ModuleEngine $e) {
+                    $e->applyTenantScope($q, 'meetings', 't');
+                    if ($e->ctx->isEmployee()) {
+                        $uid = $e->ctx->user->id;
+                        $q->where(fn ($w) => $w->where('t.organizer_id', $uid)
+                            ->orWhereExists(fn ($x) => $x->from('meeting_attendees as ma')
+                                ->whereColumn('ma.meeting_id', 't.id')->where('ma.user_id', $uid)));
+                    }
+                },
                 'fields' => [
                     'title' => F::col('title'),
-                    'type' => F::ref('meeting_types', 'type_id'),
-                    'room' => F::ref('meeting_rooms', 'room_id'),
+                    'type' => F::ref('meeting_types', 'type_id', 'r.name', false),
+                    'room' => F::ref('meeting_rooms', 'room_id', 'r.name', false),
                     'organizer' => F::user('organizer_id'),
                     'date' => F::date('meeting_date'),
                     'time' => F::time('start_time'),
                     'endTime' => F::time('end_time'),
+                    'recurrence' => F::enum('recurrence', ['None', 'Daily', 'Weekly', 'Monthly']),
+                    'recurrenceEnd' => F::date('recurrence_end_date'),
+                    'description' => F::col('description'),
+                    'agenda' => F::col('agenda'),
                 ],
                 'status' => F::statusCol(),
-                'derive' => function (array $row, array $input, bool $creating) {
-                    if (isset($row['start_time'])) {
-                        $row['end_time'] ??= date('H:i:s', strtotime($row['start_time']) + 3600);
+                'protect' => ['meeting_attendees' => 'meeting_id', 'meeting_minutes' => 'meeting_id', 'action_items' => 'meeting_id'],
+                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+                    if ($creating) {
+                        $row['organizer_id'] ??= $e->ctx->user->id;
                     }
                     if (isset($row['start_time'], $row['end_time'])) {
-                        $row['duration'] = max(0, (int) ((strtotime($row['end_time']) - strtotime($row['start_time'])) / 60));
-                    }
-                    if ($creating) {
-                        $row['meeting_date'] ??= now()->toDateString();
-                        $row['start_time'] ??= '10:00:00';
-                        $row['end_time'] ??= '11:00:00';
-                        $row['duration'] ??= 60;
+                        if (strtotime((string) $row['end_time']) <= strtotime((string) $row['start_time'])) {
+                            throw ValidationException::withMessages(['endTime' => 'End time must be after the start time.']);
+                        }
+                        $row['duration'] = (int) round((strtotime((string) $row['end_time']) - strtotime((string) $row['start_time'])) / 60);
+                    } elseif (isset($row['start_time'])) {
+                        $row['end_time'] = date('H:i:s', strtotime((string) $row['start_time']) + 3600);
+                        $row['duration'] = 60;
                     }
 
                     return $row;
                 },
             ],
-            'meetingTypes' => self::ref('Meeting Types', 'meeting_types'),
+            'meetingTypes' => self::ref('Meeting Types', 'meeting_types', [
+                'protect' => ['meetings' => 'type_id'],
+            ]),
             'meetingRooms' => self::ref('Meeting Rooms', 'meeting_rooms', ['fields' => [
                 'name' => F::col('name'), 'code' => F::col('location'), 'description' => F::col('description'),
-                'capacity' => F::col('capacity', 'int'),
+                'capacity' => F::ranged('capacity', 1, 100000, true),
+                'type' => F::enum('type', ['Physical', 'Virtual']),
+                'equipment' => F::col('equipment'),
+                'bookingUrl' => F::col('booking_url'),
             ]]),
             'meetingAttendees' => [
                 'title' => 'Meeting Attendees', 'table' => 'meeting_attendees',
@@ -1099,8 +1189,18 @@ class ModuleRegistry
                     'meeting' => F::ref('meetings', 'meeting_id', 'r.title', false),
                     'name' => F::user('user_id'),
                     'email' => F::expr('(select u.email from users u where u.id = t.user_id)'),
+                    'attendance' => F::enum('attendance_status', ['Not Attended', 'Present', 'Late', 'Left Early']),
+                    'rsvpDate' => F::col('rsvp_date', 'datetime'),
                 ],
                 'status' => F::statusCol('rsvp_status'),
+                'unique' => [['meeting_id', 'user_id']],
+                'derive' => function (array $row, array $input, bool $creating) {
+                    if (isset($row['rsvp_status'])) {
+                        $row['rsvp_date'] = now();
+                    }
+
+                    return $row;
+                },
             ],
             'meetingMinutes' => [
                 'title' => 'Meeting Minutes', 'table' => 'meeting_minutes',
@@ -1109,20 +1209,48 @@ class ModuleRegistry
                     'author' => F::user('recorded_by'),
                     'date' => F::col('recorded_at', 'date'),
                     'topic' => F::col('topic'),
+                    'type' => F::enum('type', ['Discussion', 'Decision', 'Action Item', 'Note']),
                     'notes' => F::col('content'),
                 ],
                 'status' => F::statusConst('Published'),
+                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+                    if ($creating) {
+                        $row['recorded_by'] ??= $e->ctx->user->id;
+                        $row['recorded_at'] ??= now();
+                    }
+
+                    return $row;
+                },
             ],
             'actionItems' => [
-                'title' => 'Action Items', 'table' => 'action_items',
+                'title' => 'Action Items', 'table' => 'action_items', 'selfService' => true, 'self' => 'assigned_to',
                 'fields' => [
                     'title' => F::col('title'),
                     'owner' => F::user('assigned_to'),
                     'meeting' => F::ref('meetings', 'meeting_id', 'r.title', false),
                     'due' => F::date('due_date'),
-                    'priority' => F::col('priority'),
+                    'priority' => F::enum('priority', ['Low', 'Medium', 'High', 'Critical']),
+                    'progress' => F::ranged('progress_percentage', 0, 100, true),
+                    'completedDate' => F::date('completed_date'),
+                    'notes' => F::col('notes'),
                 ],
                 'status' => F::statusCol(),
+                'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+                    if ($creating) {
+                        $row['assigned_to'] ??= $e->ctx->user->id;
+                    }
+                    $status = $row['status'] ?? null;
+                    if ($status === 'Completed') {
+                        $row['completed_date'] ??= now()->toDateString();
+                        $row['progress_percentage'] = 100;
+                    }
+                    $due = $row['due_date'] ?? null;
+                    if ($status && $status !== 'Completed' && $due && $due < now()->toDateString()) {
+                        $row['status'] = 'Overdue';
+                    }
+
+                    return $row;
+                },
             ],
             'travel' => [
                 'title' => 'Trips', 'table' => 'trips', 'selfService' => true,
@@ -1293,7 +1421,7 @@ class ModuleRegistry
                     'plan' => F::expr('(select p.name from plans p where p.id = t.plan_id)'),
                     'planExpires' => F::date('plan_expire_date'),
                     'people' => F::expr('(select count(*) from employees e where e.created_by = t.id or e.created_by in (select x.id from users x where x.created_by = t.id))', 'int'),
-                    'users' => F::expr(Billing::SEAT_SQL, 'int'),
+                    'users' => F::expr('(select count(*) from users x where x.created_by = t.id)', 'int'),
                     'created' => F::expr('t.created_at::date', 'date'),
                     'loginEnabled' => F::expr("case when t.status = 'active' then 'Yes' else 'No' end"),
                     'referralCode' => F::col('referral_code'),
@@ -1334,9 +1462,7 @@ class ModuleRegistry
                     $company->status = $loginEnabled ? 'active' : 'inactive';
                     $company->lang = $e->ctx->user->lang ?? 'en';
                     $company->created_by = $e->ctx->user->id;
-                    // M1-B6: only pre-verify when email verification is off (setting read straight from the table)
-                    $verify = DB::table('settings')->where('key', 'emailVerification')->whereIn('user_id', [$e->ctx->user->id, 1])->value('value');
-                    $company->email_verified_at = in_array($verify, ['1', 'on', 'true'], true) ? null : now();
+                    $company->email_verified_at = now();
 
                     $plan = ! empty($input['plan'])
                         ? DB::table('plans')->whereRaw('lower(name) = lower(?)', [$input['plan']])->first()
@@ -1347,7 +1473,7 @@ class ModuleRegistry
                     if ($plan) {
                         $yearly = F::normalize((string) ($input['billing'] ?? '')) === 'yearly' || $plan->duration === 'yearly';
                         $company->plan_id = $plan->id;
-                        $company->plan_expire_date = Billing::expiryFor($plan, $yearly);
+                        $company->plan_expire_date = $yearly ? now()->addYear() : now()->addMonth();
                         $company->plan_is_active = 1;
                     }
                     $company->save();
@@ -1428,7 +1554,10 @@ class ModuleRegistry
                                 'ordered_at' => now(), 'processed_at' => now(), 'processed_by' => auth()->id(),
                                 'notes' => 'Plan upgraded by super admin',
                             ]);
-                            Billing::assign($id, $plan, $yearly);
+                            DB::table('users')->where('id', $id)->update([
+                                'plan_id' => $plan->id, 'plan_is_active' => 1,
+                                'plan_expire_date' => $yearly ? now()->addYear() : now()->addMonth(), 'updated_at' => now(),
+                            ]);
 
                             return "Plan changed to {$plan->name} (" . ($yearly ? 'yearly' : 'monthly') . ')';
                         },
@@ -1563,7 +1692,10 @@ class ModuleRegistry
                             $request = \App\Models\PlanRequest::findOrFail($id);
                             $plan = \App\Models\Plan::findOrFail($request->plan_id);
                             $request->update(['status' => 'approved', 'approved_at' => now(), 'approved_by' => auth()->id()]);
-                            Billing::assign($request->user_id, $plan, $plan->duration === 'yearly');
+                            DB::table('users')->where('id', $request->user_id)->update([
+                                'plan_id' => $plan->id, 'plan_is_active' => 1, 'updated_at' => now(),
+                                'plan_expire_date' => $plan->duration === 'yearly' ? now()->addYear() : now()->addMonth(),
+                            ]);
                             \App\Models\PlanOrder::create([
                                 'user_id' => $request->user_id, 'plan_id' => $plan->id, 'billing_cycle' => $plan->duration === 'yearly' ? 'yearly' : 'monthly',
                                 'original_price' => 0, 'discount_amount' => 0, 'final_price' => 0, 'payment_method' => 'plan_request',
@@ -1904,6 +2036,6 @@ class ModuleRegistry
             ],
         ];
 
-        return QaRules::apply(CompanyFeatures::apply($defs));
+        return EmployeePrivacy::apply(CompanyFeatures::apply($defs));
     }
 }

@@ -68,26 +68,18 @@ class AttendanceRegularization extends BaseModel
     public function applyToAttendanceRecord()
     {
         if ($this->status === 'approved' && $this->attendanceRecord) {
-            // Update the attendance record with requested times (calculateTotalHours() reads the saved values)
             $record = $this->attendanceRecord;
-            $record->update([
+
+            // Set the attributes on the instance (not update()) so clock_in/clock_out stay
+            // dirty: processAttendance() only recalculates status for dirty clock fields.
+            $record->forceFill([
                 'clock_in' => $this->requested_clock_in,
                 'clock_out' => $this->requested_clock_out,
+                'is_absent' => false,
             ]);
 
             // Process complete attendance calculation with shift and policy
             $record->processAttendance();
-
-            // QA M6-B1: processAttendance() only re-derives the status while clock_in/out are dirty, which
-            // update() already cleared — so an absent day stayed absent. Derive it from the hours here.
-            $record->refresh();
-            if (! $record->is_holiday && ! in_array($record->status, ['on_leave', 'holiday'], true)) {
-                $standard = ($record->shift && $record->shift->working_hours > 0) ? (float) $record->shift->working_hours : 8.0;
-                $hours = (float) $record->total_hours;
-                $record->status = $hours >= $standard / 2 ? 'present' : ($hours > 0 ? 'half_day' : 'absent');
-                $record->is_absent = $record->status === 'absent';
-                $record->save();
-            }
         }
     }
 }

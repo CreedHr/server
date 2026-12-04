@@ -22,17 +22,6 @@ class ModuleEngine
 {
     private const MAX_PAGE_SIZE = 500;
 
-    /** Numeric columns that may legitimately be negative (everything else defaults to min 0). */
-    private const SIGNED_COLUMNS = ['manual_adjustment', 'salary_adjustment', 'clock_in_latitude', 'clock_in_longitude', 'clock_out_latitude', 'clock_out_longitude'];
-
-    /** Child tables whose rows may disappear with the parent (pivots, logs) — not counted as "in use". */
-    private const DELETE_IGNORE = [
-        'holiday_branch', 'announcement_branch', 'announcement_department', 'announcement_views', 'training_type_department',
-        'candidate_tag_assignments', 'role_has_permissions', 'model_has_roles', 'model_has_permissions',
-        'recruitment_activity_logs', 'recruitment_audit_logs', 'recruitment_notifications', 'application_stage_history',
-        'personal_access_tokens', 'sessions', 'settings', 'payment_settings', 'user_email_templates', 'media',
-    ];
-
     public function __construct(
         public readonly ApiContext $ctx,
         public readonly string $key,
@@ -66,11 +55,6 @@ class ModuleEngine
 
         $ctx = $this->ctx;
 
-        // QA M1-B3: modules outside the company's plan are unavailable to everyone in the tenant
-        if (empty($this->def['platform']) && ! $ctx->isSuperAdmin() && ! Billing::planAllows($ctx->companyId, $this->key)) {
-            return false;
-        }
-
         if (! empty($this->def['platform'])) {
             if ($ctx->isSuperAdmin()) {
                 return true;
@@ -97,43 +81,21 @@ class ModuleEngine
             return true;
         }
 
-        // employee: the company's Employee role decides (Roles & Permissions), like staff.
-        // Rows stay limited to their own unless the role holds manage-any-x (see baseQuery).
-        if (in_array($this->key, PermissionMap::EMPLOYEE_NEVER, true)) {
+        // employee
+        if (($this->def['employee'] ?? 'read') === 'hidden') {
             return false;
         }
+        if ($action === 'read') {
+            return true;
+        }
 
-        return $ctx->can($this->permissions()[$action] ?? []);
+        return ! empty($this->def['selfService']);
     }
 
     /** Spatie permission names for this module (see PermissionMap). */
     public function permissions(): array
     {
-        return $this->ctx->isEmployee()
-            ? PermissionMap::forEmployee($this->key, $this->table())
-            : PermissionMap::for($this->key, $this->table());
-    }
-
-    /** Employee whose role holds manage-any-x: reads company-wide rows (writes stay on their own). */
-    public function employeeWide(): bool
-    {
-        if (! $this->ctx->isEmployee()) {
-            return false;
-        }
-        $any = $this->permissions()['any'] ?? null;
-
-        return $any !== null && $this->ctx->can($any);
-    }
-
-    /** Employees edit/delete only their own rows, even when they may read everyone's. */
-    private function assertEmployeeOwnsRow(int $id): void
-    {
-        if (! $this->employeeWide() || ! ($self = $this->selfColumn())) {
-            return;
-        }
-        if ((int) DB::table($this->table())->where('id', $id)->value($self) !== (int) $this->ctx->user->id) {
-            throw new HttpException(403, "You can only change your own {$this->def['title']} records.");
-        }
+        return PermissionMap::for($this->key, $this->table());
     }
 
     /** Staff with only manage-own-x (no manage-any-x) see just the rows they created or own. */
@@ -204,15 +166,7 @@ class ModuleEngine
             $this->applyTenantScope($q, $this->table(), 't');
         }
 
-        // C2: soft-deleted rows are never served (list, find, update, delete, actions)
-        if (SchemaCache::hasColumn($this->table(), 'deleted_at')) {
-            $q->whereNull('t.deleted_at');
-        }
-
-        $employeeOwn = $this->ctx->isEmployee() && ! $this->employeeWide();
-        if ($employeeOwn && isset($this->def['employeeScope'])) {
-            ($this->def['employeeScope'])($q, $this); // e.g. meetings: only ones they organise or attend
-        } elseif ($employeeOwn && ($self = $this->selfColumn())) {
+        if ($this->ctx->isEmployee() && ($self = $this->selfColumn())) {
             $q->where("t.{$self}", $this->ctx->user->id);
         }
         if ($this->staffOwnOnly()) {
@@ -230,6 +184,11 @@ class ModuleEngine
                     $w->whereRaw('false');
                 }
             });
+        }
+
+        // soft-deleted rows must disappear from lists, finds, updates and deletes
+        if (SchemaCache::hasColumn($this->table(), 'deleted_at')) {
+            $q->whereNull('t.deleted_at');
         }
 
         return $q;
@@ -251,9 +210,6 @@ class ModuleEngine
     public function statusSql(): ?string
     {
         $s = $this->def['status'];
-        if (isset($s['readSql'])) {
-            return $s['readSql']; // derived display status (e.g. action items past due → Overdue)
-        }
 
         return match ($s['kind']) {
             'col', 'bool' => str_contains($s['col'], '.') ? $s['col'] : "t.{$s['col']}",
@@ -475,7 +431,6 @@ class ModuleEngine
     public function create(array $input): array
     {
         $this->authorize('create');
-        $this->validateInput($input, true);
         $this->assertUnique($input, null);
 
         $id = $this->guarded(function () use ($input) {
@@ -498,10 +453,9 @@ class ModuleEngine
     public function update(int $id, array $input): array
     {
         $this->authorize('update');
-        $current = $this->find($id); // scope + existence check
-        $this->assertEmployeeOwnsRow($id);
-        $this->validateInput($input, false, $current);
-        $this->assertUnique($input + $current, $id);
+        $this->find($id); // scope + existence check
+        $this->assertStillPending($id, 'changed');
+        $this->assertUnique($input, $id);
 
         $this->guarded(function () use ($id, $input) {
             if (isset($this->def['update'])) {
@@ -531,7 +485,7 @@ class ModuleEngine
     {
         $this->authorize('delete');
         $this->find($id);
-        $this->assertEmployeeOwnsRow($id);
+        $this->assertStillPending($id, 'cancelled');
         $this->assertNoDependents($id);
 
         $this->guarded(function () use ($id) {
@@ -548,202 +502,18 @@ class ModuleEngine
         });
     }
 
-    // ------------------------------------------------------------------ validation (QA C1 / C3 / C5)
-
     /**
-     * SPA keys that must be supplied on create: the definition's `required` list plus every field
-     * whose column (or FK) is NOT NULL without a DB default — minus `optional` (filled by derive).
-     * Nothing a user can see is invented any more; autofill only covers hidden/audit columns.
+     * `lockAfterDecision`: an employee may edit or cancel their own request only while it is
+     * still pending. Once a manager approved/rejected it, the record is history.
      */
-    public function requiredKeys(): array
+    private function assertStillPending(int $id, string $verb): void
     {
-        $keys = $this->def['required'] ?? [];
-        if (empty($this->def['noAutoRequired'])) {
-            foreach ($this->def['fields'] as $key => $spec) {
-                $column = match ($spec['kind']) {
-                    'col', 'bool' => str_contains($spec['col'], '.') ? null : $spec['col'],
-                    'ref', 'user' => $spec['fk'],
-                    default => null,
-                };
-                if ($column && (SchemaCache::column($this->table(), $column)['required'] ?? false)) {
-                    $keys[] = $key;
-                }
-            }
+        if (empty($this->def['lockAfterDecision']) || ! $this->ctx->isEmployee()) {
+            return;
         }
-        $keys = array_diff(array_unique($keys), $this->def['optional'] ?? []);
-        // employees filing their own records: the employee field is forced to themselves
-        if ($this->ctx->isEmployee() && ($self = $this->selfColumn())) {
-            $keys = array_filter($keys, fn ($k) => ! (($this->def['fields'][$k]['kind'] ?? '') === 'user' && ($this->def['fields'][$k]['fk'] ?? '') === $self));
-        }
-
-        return array_values($keys);
-    }
-
-    /** key => {type, label} for every field the server reads (F::none excluded), for the SPA's tables/forms. */
-    public function fieldTypes(): array
-    {
-        $out = [];
-        foreach ($this->def['fields'] as $key => $spec) {
-            if ($spec['kind'] === 'none') {
-                continue;
-            }
-            $cast = $spec['cast'] ?? null;
-            $dbType = null;
-            if ($spec['kind'] === 'col' && ! str_contains($spec['col'], '.')) {
-                $dbType = SchemaCache::columnType($this->table(), $spec['col']);
-                $cast ??= $this->castForType($dbType);
-            }
-            $type = match (true) {
-                $spec['kind'] === 'bool' => 'select',
-                $spec['kind'] === 'col' && $this->allowedValues($spec) !== null => 'select',
-                $cast === 'date' => 'date',
-                $cast === 'time' => 'time',
-                $cast === 'number', $cast === 'int' => 'number',
-                $dbType === 'text' || $dbType === 'json' || $dbType === 'jsonb' => 'textarea',
-                default => 'text',
-            };
-            $out[$key] = ['type' => $type, 'label' => $this->fieldLabel($key)];
-        }
-
-        return $out;
-    }
-
-    /** SPA keys the server shows but cannot store (F::none). */
-    public function unstoredKeys(): array
-    {
-        return array_keys(array_filter($this->def['fields'], fn ($s) => $s['kind'] === 'none'));
-    }
-
-    /** Keys the SPA may write although they read through an expression (consumed by derive/afterSave). */
-    private function writableKeys(): array
-    {
-        $keys = array_merge($this->def['writableExpr'] ?? [], $this->def['unstoredOk'] ?? []);
-        foreach ($this->def['form'] ?? [] as $field) {
-            $keys[] = $field['key'];
-        }
-
-        return array_unique($keys);
-    }
-
-    private function fieldLabel(string $key): string
-    {
-        foreach ($this->def['form'] ?? [] as $field) {
-            if (($field['key'] ?? null) === $key) {
-                return $field['label'];
-            }
-        }
-
-        return ucfirst($this->labelOf($key));
-    }
-
-    /** 422 with every missing required field (create), or a required field being blanked (update). */
-    public function validateInput(array $input, bool $creating, ?array $current = null): void
-    {
-        $errors = [];
-        foreach ($this->requiredKeys() as $key) {
-            $present = array_key_exists($key, $input);
-            if ($creating ? (! $present || $this->blank($input[$key])) : ($present && $this->blank($input[$key]))) {
-                $errors[$key] = $this->fieldLabel($key) . ' is required.';
-            }
-        }
-        // QA M8-B11: a value for a field the server cannot store is an error, not silently dropped
-        foreach ($this->unstoredKeys() as $key) {
-            if (array_key_exists($key, $input) && ! $this->blank($input[$key])) {
-                $errors[$key] = $this->fieldLabel($key) . ' cannot be saved (not stored by the server).';
-            }
-        }
-        // cross-field rules see the merged record on update: fn(array $values, bool $creating, engine): ?array [key => msg]
-        $values = $current ? array_merge($current, $input) : $input;
-        foreach ($this->def['rules'] ?? [] as $rule) {
-            if ($found = $rule($values, $creating, $this, $input)) {
-                $errors += $found;
-            }
-        }
-        if ($errors) {
-            throw ValidationException::withMessages($errors);
-        }
-    }
-
-    /**
-     * Per-tenant uniqueness (`unique` => [['name'], ['employee', 'cycle'], …] of SPA keys).
-     * Compared case-insensitively on what the user sees, ignoring soft-deleted rows.
-     */
-    public function assertUnique(array $values, ?int $id): void
-    {
-        foreach ($this->def['unique'] ?? [] as $keys) {
-            $q = $this->baseQuery();
-            foreach ($keys as $key) {
-                $value = $values[$key] ?? null;
-                if ($this->blank($value)) {
-                    continue 2; // incomplete combination: nothing to compare
-                }
-                $spec = $this->def['fields'][$key];
-                $sql = $this->fieldSql($spec);
-                if ($spec['kind'] === 'col' && in_array(SchemaCache::columnType($this->table(), $spec['col']), ['date', 'timestamp'], true)) {
-                    $q->whereRaw("({$sql})::date = ?::date", [(string) $value]);
-                } else {
-                    $q->whereRaw("lower(trim(({$sql})::text)) = lower(trim(?))", [(string) $value]);
-                }
-            }
-            if ($id) {
-                $q->where('t.id', '!=', $id);
-            }
-            if ($q->exists()) {
-                $what = implode(' + ', array_map(fn ($k) => strtolower($this->fieldLabel($k)), $keys));
-                throw ValidationException::withMessages([$keys[0] => "A {$this->singularTitle()} with this {$what} already exists."]);
-            }
-        }
-    }
-
-    private function singularTitle(): string
-    {
-        $t = strtolower($this->def['title']);
-
-        return str_ends_with($t, 'ies') ? substr($t, 0, -3) . 'y' : (str_ends_with($t, 's') ? substr($t, 0, -1) : $t);
-    }
-
-    /**
-     * QA C3: refuse to delete a record other records still point at (instead of cascading or
-     * nulling them silently). Pivot/log tables in DELETE_IGNORE don't count. For people
-     * (users/employees) only HR history columns (employee_id, user_id, …) are checked.
-     */
-    public function assertNoDependents(int $id): void
-    {
-        $table = $this->table();
-        $columnsFilter = null;
-        if ($table === 'employees') {
-            $id = (int) DB::table('employees')->where('id', $id)->value('user_id');
-            $table = 'users';
-        }
-        if ($table === 'users') {
-            if (! in_array($this->key, ['employees', 'users', 'staff'], true)) {
-                return; // companies: deleting a tenant is a separate, deliberate action
-            }
-            $columnsFilter = ['employee_id', 'user_id', 'assigned_to', 'organizer_id', 'reviewer_id', 'buddy_employee_id', 'referring_employee_id'];
-        }
-        $allowed = $this->def['cascadeOk'] ?? [];
-        $uses = [];
-        foreach (SchemaCache::referencedBy($table) as $ref) {
-            if ($ref['table'] === $table || in_array($ref['table'], self::DELETE_IGNORE, true) || in_array($ref['table'], $allowed, true)) {
-                continue;
-            }
-            if ($columnsFilter !== null && ! in_array($ref['column'], $columnsFilter, true)) {
-                continue;
-            }
-            if ($table === 'users' && $ref['table'] === 'employees') {
-                continue; // the employee profile itself is removed with the person
-            }
-            $q = DB::table($ref['table'])->where($ref['column'], $id);
-            if (SchemaCache::hasColumn($ref['table'], 'deleted_at')) {
-                $q->whereNull('deleted_at');
-            }
-            if ($n = $q->count()) {
-                $uses[$ref['table']] = ($uses[$ref['table']] ?? 0) + $n;
-            }
-        }
-        if ($uses) {
-            $list = implode(', ', array_map(fn ($t, $n) => $n . ' ' . str_replace('_', ' ', $t), array_keys($uses), $uses));
-            throw ValidationException::withMessages(['_' => "Can't delete: still used by {$list}. Remove or reassign those first."]);
+        $status = strtolower((string) DB::table($this->table())->where('id', $id)->value('status'));
+        if ($status !== '' && $status !== 'pending') {
+            throw ValidationException::withMessages(['_' => "This request is already {$status} and can no longer be {$verb}."]);
         }
     }
 
@@ -791,6 +561,10 @@ class ModuleEngine
 
         if (isset($this->def['derive'])) {
             $row = ($this->def['derive'])($row, $input, $creating, $this, $id);
+        }
+
+        if ($creating) {
+            $this->assertRequired($row, $input);
         }
 
         // never write NULL into a NOT NULL column on update
@@ -876,12 +650,10 @@ class ModuleEngine
                 if (! is_numeric($clean)) {
                     throw ValidationException::withMessages([$key => "'{$value}' must be a number."]);
                 }
-                $number = (float) $clean;
-                $min = array_key_exists('min', $spec) ? $spec['min'] : (in_array($column, self::SIGNED_COLUMNS, true) ? null : 0);
-                if ($min !== null && $number < $min) {
-                    throw ValidationException::withMessages([$key => $min == 0 ? 'Must not be negative.' : "Must be at least {$min}."]);
+                if (isset($spec['min']) && (float) $clean < (float) $spec['min']) {
+                    throw ValidationException::withMessages([$key => "Must be at least {$spec['min']}."]);
                 }
-                if (isset($spec['max']) && $number > $spec['max']) {
+                if (isset($spec['max']) && (float) $clean > (float) $spec['max']) {
                     throw ValidationException::withMessages([$key => "Must be at most {$spec['max']}."]);
                 }
                 $meta = SchemaCache::column($table, $column);
@@ -900,6 +672,14 @@ class ModuleEngine
                 return is_string($value) ? $value : json_encode($value);
             default:
                 $text = is_scalar($value) ? trim((string) $value) : json_encode($value);
+                if ((isset($spec['min']) || isset($spec['max'])) && is_numeric($text)) {
+                    if (isset($spec['min']) && (float) $text < (float) $spec['min']) {
+                        throw ValidationException::withMessages([$key => "Must be at least {$spec['min']}."]);
+                    }
+                    if (isset($spec['max']) && (float) $text > (float) $spec['max']) {
+                        throw ValidationException::withMessages([$key => "Must be at most {$spec['max']}."]);
+                    }
+                }
                 $max = SchemaCache::column($table, $column)['max'] ?? null;
                 if ($max !== null && mb_strlen($text) > $max) {
                     throw ValidationException::withMessages([$key => "Must be at most {$max} characters."]);
@@ -930,6 +710,128 @@ class ModuleEngine
                 throw $e;
             }
             throw ValidationException::withMessages(['_' => $message]);
+        }
+    }
+
+    /**
+     * Every NOT NULL column that the SPA can write must be present when creating a row.
+     * Stops the old behaviour of silently inventing "General" names and first-parent FKs.
+     */
+    private function assertRequired(array $row, array $input): void
+    {
+        $required = [];
+        foreach ($this->def['fields'] as $key => $spec) {
+            $column = match ($spec['kind']) {
+                'col' => ! str_contains($spec['col'], '.') ? $spec['col'] : null,
+                'ref', 'user' => $spec['fk'],
+                default => null,
+            };
+            if ($column === null || ! SchemaCache::hasColumn($this->table(), $column)) {
+                continue;
+            }
+            if (! (SchemaCache::column($this->table(), $column)['required'] ?? false)) {
+                continue;
+            }
+            $required[$column] = $key;
+        }
+
+        $errors = [];
+        foreach ($required as $column => $key) {
+            if (! array_key_exists($column, $row) || $row[$column] === null || $row[$column] === '') {
+                $errors[$key] = $this->labelOf($key) . ' is required.';
+            }
+        }
+        // status is a first-class SPA field even when it is not in `fields`
+        $s = $this->def['status'];
+        if (empty($this->def['statusLocked']) && in_array($s['kind'], ['col'], true) && ! str_contains($s['col'], '.')
+            && (SchemaCache::column($this->table(), $s['col'])['required'] ?? false)
+            && ! array_key_exists($s['col'], $row)) {
+            $errors['status'] ??= 'status is required.';
+        }
+
+        if ($errors) {
+            throw ValidationException::withMessages($errors);
+        }
+    }
+
+    /** Def-level `unique` rules: [[column, …], …] or [column => label]. */
+    private function assertUnique(array $input, ?int $id): void
+    {
+        foreach ($this->def['unique'] ?? [] as $ruleKey => $rule) {
+            $columns = is_array($rule) ? $rule : [$rule];
+            $where = [];
+            foreach ($columns as $column) {
+                $key = $this->fieldKeyFor($column);
+                $value = $input[$key] ?? null;
+                if ($this->blank($value)) {
+                    continue 2; // nothing supplied: nothing to clash with
+                }
+                $spec = $this->def['fields'][$key] ?? null;
+                try {
+                    $where[$column] = match ($spec['kind'] ?? 'col') {
+                        // never create a reference just to run a uniqueness check
+                        'ref' => $this->resolveRef($spec + ['create' => false], (string) $value, $key),
+                        'user' => $this->resolveUser((string) $value, $key),
+                        'bool' => $this->boolWrite($spec, (string) $value),
+                        default => $this->convert($this->table(), $column, $value, $key, $spec ?? []),
+                    };
+                } catch (ValidationException) {
+                    return; // unknown reference: the write itself will report it
+                }
+            }
+            if (! $where) {
+                continue;
+            }
+            $q = DB::table($this->table())->where($where);
+            if ($id !== null) {
+                $q->where('id', '!=', $id);
+            }
+            if (SchemaCache::hasColumn($this->table(), 'deleted_at')) {
+                $q->whereNull('deleted_at');
+            }
+            if (SchemaCache::hasColumn($this->table(), 'company_id')) {
+                $q->where('company_id', $this->ctx->companyId);
+            } elseif (SchemaCache::hasColumn($this->table(), 'created_by') && ! $this->ctx->isSuperAdmin()) {
+                $q->whereIn('created_by', $this->ctx->companyUserIds);
+            }
+            if ($q->exists()) {
+                $labels = array_map(fn ($c) => $this->labelOf($this->fieldKeyFor($c)), array_keys($where));
+                throw ValidationException::withMessages([
+                    $this->fieldKeyFor($columns[0]) => implode(' + ', $labels) . ' already exists.',
+                ]);
+            }
+        }
+    }
+
+    private function fieldKeyFor(string $column): string
+    {
+        foreach ($this->def['fields'] as $key => $spec) {
+            if (($spec['kind'] === 'col' && ($spec['col'] ?? null) === $column)
+                || (in_array($spec['kind'], ['ref', 'user'], true) && ($spec['fk'] ?? null) === $column)) {
+                return $key;
+            }
+        }
+
+        return $column;
+    }
+
+    /** Def-level `protect`: child tables that must not be orphaned or silently cascaded. */
+    private function assertNoDependents(int $id): void
+    {
+        foreach ($this->def['protect'] ?? [] as $table => $column) {
+            if (! SchemaCache::hasTable($table) || ! SchemaCache::hasColumn($table, $column)) {
+                continue;
+            }
+            $q = DB::table($table)->where($column, $id);
+            if (SchemaCache::hasColumn($table, 'deleted_at')) {
+                $q->whereNull('deleted_at');
+            }
+            $count = $q->count();
+            if ($count > 0) {
+                throw ValidationException::withMessages([
+                    '_' => "This {$this->def['title']} is still used by {$count} " . str_replace('_', ' ', $table) . ' record(s). Remove or reassign them first.',
+                ]);
+            }
         }
     }
 
@@ -1121,14 +1023,15 @@ class ModuleEngine
                     }
                     break;
                 case 'expr':
+                    if (empty($spec['writable'])) {
+                        $readonly[] = $key;
+                    }
+                    break;
                 case 'none':
                     $readonly[] = $key;
                     break;
             }
         }
-        // QA M3-B6: fields the form edits (role, branch, audience…) are not read-only
-        $readonly = array_values(array_diff($readonly, $this->writableKeys()));
-        $canWrite = $this->allows('create') || $this->allows('update');
 
         $s = $this->def['status'];
         $statuses = match ($s['kind']) {
@@ -1159,12 +1062,9 @@ class ModuleEngine
             'statusEditable' => in_array($s['kind'], ['col', 'bool'], true) && empty($this->def['statusLocked']),
             'options' => $options,
             'readonly' => $readonly,
-            'unstored' => $this->unstoredKeys(),
-            'fields' => $this->fieldTypes(), // QA C7: the SPA syncs its registry fields with these
-
-            'required' => $this->requiredKeys(),
-            // QA M3-B5: no form for callers who can't write
-            'form' => isset($this->def['form']) && $canWrite ? $this->resolveFormFields($this->def['form']) : null,
+            // Shape of the module for clients that have no record to copy (mobile "new" form)
+            'fields' => $this->fieldManifest($options, $readonly),
+            'form' => isset($this->def['form']) ? $this->resolveFormFields($this->def['form']) : null,
             'actions' => $actions,
             'dateFilter' => isset($this->def['dateFilter']) ? $this->def['dateFilter']['label'] : null,
             'can' => [
@@ -1174,6 +1074,39 @@ class ModuleEngine
                 'delete' => $this->allows('delete'),
             ],
         ];
+    }
+
+    /**
+     * Writability + control type for every field, so a client can render a create form
+     * without an existing record to inspect.
+     */
+    private function fieldManifest(array $options, array $readonly): array
+    {
+        $out = [];
+        foreach ($this->def['fields'] as $key => $spec) {
+            if (in_array($key, $readonly, true)) {
+                continue;
+            }
+            $cast = $spec['cast'] ?? null;
+            $types = ['number' => 'number', 'int' => 'number', 'money' => 'money', 'date' => 'date', 'time' => 'text', 'datetime' => 'text'];
+            $type = match (true) {
+                $spec['kind'] === 'bool' => 'select',
+                in_array($spec['kind'], ['ref', 'user'], true) => 'select',
+                isset($options[$key]) => 'select',
+                isset($spec['min'], $spec['max']) => 'number',
+                $cast !== null && isset($types[$cast]) => $types[$cast],
+                default => 'text',
+            };
+            $column = $spec['kind'] === 'col' && ! str_contains($spec['col'], '.') ? $spec['col'] : null;
+            $out[] = [
+                'key' => $key,
+                'type' => $type,
+                'required' => $column !== null && (SchemaCache::column($this->table(), $column)['required'] ?? false),
+                'options' => $options[$key] ?? null,
+            ];
+        }
+
+        return $out;
     }
 
     /** Resolve dynamic `options` (Closure) in server-defined form fields. */
@@ -1216,10 +1149,6 @@ class ModuleEngine
         }
         if (! $this->actionAllowed($spec)) {
             throw new HttpException(403, "You are not allowed to {$spec['label']}.");
-        }
-        // QA M3-B4: acting on your own account is refused clearly (your row is outside the tenant user scope)
-        if ($this->table() === 'users' && $id === (int) $this->ctx->user->id) {
-            throw ValidationException::withMessages(['_' => "You can't {$spec['label']} on your own account."]);
         }
         $row = $this->find($id);
         if (isset($spec['visible']) && ! ($spec['visible'])($row, $this)) {

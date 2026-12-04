@@ -37,7 +37,7 @@ class CompanyFeatures
         }
         if ($what === 'users') {
             $limit = (int) $plan->max_users;
-            $count = Billing::seatCount($e->ctx->companyId); // QA M1-B9: same count as the plan page and admin grid
+            $count = DB::table('users')->where('created_by', $e->ctx->companyId)->where('type', '!=', 'employee')->count();
         } else {
             $limit = (int) $plan->max_employees;
             $count = DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)->count();
@@ -52,82 +52,14 @@ class CompanyFeatures
     {
         $q = Role::query()->whereNotIn('name', ['superadmin', 'company']);
         if (! $e->ctx->isSuperAdmin()) {
-            // QA M2-B1 / M3-B2: the company's own roles (incl. its HR/Manager/Employee copies)
-            self::ensureDefaultRoles($e->ctx->companyId);
-            $q->whereIn('created_by', $e->ctx->companyUserIds);
+            $own = (clone $q)->whereIn('created_by', $e->ctx->companyUserIds)->get();
+            if ($own->isNotEmpty()) {
+                return $own;
+            }
+            $q->whereIn('name', ['employee', 'hr', 'manager']);
         }
 
         return $q->orderBy('label')->get();
-    }
-
-    /** Is this the (template or per-company) Employee role? Its users keep users.type = 'employee'. */
-    public static function isEmployeeRole(Role|string $role): bool
-    {
-        $name = $role instanceof Role ? $role->name : $role;
-
-        return $name === 'employee' || (bool) preg_match('/^c\d+-employee$/', $name);
-    }
-
-    /** users.type for someone given this role (employee copies → 'employee', the tier). */
-    public static function typeForRole(Role $role): string
-    {
-        return self::isEmployeeRole($role) ? 'employee' : $role->name;
-    }
-
-    /** The company's own Employee role (created on first use), else the template. */
-    public static function employeeRole(?int $companyId): ?Role
-    {
-        self::ensureDefaultRoles($companyId);
-        if ($companyId) {
-            $companyUsers = DB::table('users')->where('id', $companyId)->orWhere('created_by', $companyId)->pluck('id')->all();
-            $own = Role::whereIn('created_by', $companyUsers)
-                ->where(fn ($w) => $w->where('name', 'employee')->orWhere('name', "c{$companyId}-employee"))->first();
-            if ($own) {
-                return $own;
-            }
-        }
-
-        return Role::where('name', 'employee')->first();
-    }
-
-    /**
-     * QA M2-B1: every company gets its own editable HR, Manager and (since 2026-11-24) Employee
-     * roles, copied from the seeded templates (roles `hr` / `manager` / `employee`, owned by
-     * company 2) with an internal name `c{companyId}-hr`. The Employee role now decides what the
-     * employee tier can see and do; its users keep users.type = 'employee'. Existing employees
-     * still on the shared template role are moved to the company copy.
-     */
-    public static function ensureDefaultRoles(?int $companyId): void
-    {
-        if (! $companyId) {
-            return;
-        }
-        $companyUsers = DB::table('users')->where('id', $companyId)->orWhere('created_by', $companyId)->pluck('id')->all();
-        foreach (['hr' => 'HR', 'manager' => 'Manager', 'employee' => 'Employee'] as $template => $label) {
-            $has = Role::whereIn('created_by', $companyUsers)
-                ->where(fn ($w) => $w->where('name', $template)->orWhere('name', "c{$companyId}-{$template}")->orWhereRaw('lower(label) = ?', [strtolower($label)]))
-                ->exists();
-            if ($has) {
-                continue;
-            }
-            $source = Role::where('name', $template)->first();
-            $role = new Role();
-            $role->name = "c{$companyId}-{$template}";
-            $role->label = $label;
-            $role->description = $source->description ?? null;
-            $role->guard_name = 'web';
-            $role->created_by = $companyId;
-            $role->save();
-            if ($source) {
-                $role->syncPermissions($source->permissions->pluck('name')->all());
-            }
-            if ($template === 'employee' && $source) {
-                // this company's employees move from the shared template to their own copy
-                DB::table('model_has_roles')->where('role_id', $source->id)->where('model_type', 'like', '%User')
-                    ->whereIn('model_id', $companyUsers)->update(['role_id' => $role->id]);
-            }
-        }
-        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
     }
 
     private static function resolveRole(ModuleEngine $e, string $label): Role
@@ -183,6 +115,48 @@ class CompanyFeatures
         DB::table('personal_access_tokens')->where('tokenable_type', User::class)->where('tokenable_id', $userId)->delete();
     }
 
+    /**
+     * Side effects of an approved leave, by day type:
+     *   full   every working day becomes on_leave and the balance is reduced (model logic)
+     *   half   that day becomes half_day and the balance is reduced by 0.5
+     *   short  no balance used; the attendance day only gets a note
+     */
+    private static function applyApprovedLeave(\App\Models\LeaveApplication $leave, string $dayType): string
+    {
+        if ($dayType === 'full') {
+            $leave->createAttendanceRecords();
+
+            return 'Leave approved — attendance marked and balance updated';
+        }
+        $date = substr((string) DB::table('leave_applications')->where('id', $leave->id)->value('start_date'), 0, 10);
+        $row = DB::table('leave_applications')->where('id', $leave->id)->first(['start_time', 'end_time']);
+        $typeName = (string) DB::table('leave_types')->where('id', $leave->leave_type_id)->value('name');
+        $note = $dayType === 'short'
+            ? sprintf('Short leave %s–%s', substr((string) $row->start_time, 0, 5), substr((string) $row->end_time, 0, 5))
+            : sprintf('%s (%s)', $typeName ?: 'Leave', $dayType === 'first_half' ? 'first half' : 'second half');
+        $existing = DB::table('attendance_records')->where('employee_id', $leave->employee_id)->where('date', $date)->first();
+        if ($dayType === 'short') {
+            if ($existing) {
+                DB::table('attendance_records')->where('id', $existing->id)
+                    ->update(['notes' => trim(($existing->notes ? $existing->notes . ' · ' : '') . $note), 'updated_at' => now()]);
+            }
+
+            return 'Short leave approved — no leave balance used';
+        }
+        if ($existing) {
+            DB::table('attendance_records')->where('id', $existing->id)
+                ->update(['status' => 'half_day', 'notes' => $note, 'updated_at' => now()]);
+        } else {
+            DB::table('attendance_records')->insert([
+                'employee_id' => $leave->employee_id, 'date' => $date, 'status' => 'half_day', 'is_absent' => false,
+                'total_hours' => 0, 'notes' => $note, 'created_by' => $leave->created_by, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+        }
+        $leave->refresh()->updateLeaveBalance();
+
+        return 'Half-day leave approved — 0.5 day deducted';
+    }
+
     /** Approve / Reject actions with manager comments, run through `$approve` / `$reject`. */
     private static function approvalActions(\Closure $approve, \Closure $reject, string $pending = 'Pending', string $comments = 'Manager comments'): array
     {
@@ -200,6 +174,31 @@ class CompanyFeatures
                 'handle' => $reject,
             ],
         ];
+    }
+
+    /**
+     * Route a leave decision through the company's own SMS / WhatsApp / email providers.
+     * Notifications never break the approval: failures are logged by the dispatcher.
+     */
+    private static function notifyLeaveDecision(ModuleEngine $e, \App\Models\LeaveApplication $leave, string $event): void
+    {
+        try {
+            $vars = [
+                'employee' => (string) DB::table('users')->where('id', $leave->employee_id)->value('name'),
+                'leave_type' => (string) DB::table('leave_types')->where('id', $leave->leave_type_id)->value('name'),
+                'from' => (string) $leave->start_date,
+                'to' => (string) $leave->end_date,
+                'days' => (string) $leave->total_days,
+                'status' => $event === 'leave.approved' ? 'approved' : 'rejected',
+            ];
+            $dispatcher = app(\App\Services\Integrations\NotificationDispatcher::class);
+            $dispatcher->notifyUser((int) $leave->employee_id, $event, $vars);
+            if ($e->ctx->companyId) {
+                $dispatcher->fireWebhooks((int) $e->ctx->companyId, $event, $vars + ['leave_application_id' => $leave->id]);
+            }
+        } catch (\Throwable $notifyError) {
+            report($notifyError);
+        }
     }
 
     private static function decide(string $table, int $id, string $status, ?string $comments, string $commentColumn = 'manager_comments'): void
@@ -253,7 +252,7 @@ class CompanyFeatures
             $user->name = trim((string) $input['name']);
             $user->email = $email;
             $user->password = Hash::make((string) $input['password']);
-            $user->type = self::typeForRole($role); // employee-role copies keep the employee tier
+            $user->type = $role->name;
             $user->lang = $e->ctx->user->lang ?? 'en';
             $user->status = F::normalize((string) ($input['status'] ?? 'active')) === 'inactive' ? 'inactive' : 'active';
             $user->created_by = $e->ctx->companyId ?? $e->ctx->user->id;
@@ -280,7 +279,7 @@ class CompanyFeatures
             if (! empty($input['role'])) {
                 $role = self::resolveRole($e, (string) $input['role']);
                 self::assertCanGrant($e, $role);
-                $row['type'] = self::typeForRole($role);
+                $row['type'] = $role->name;
                 User::find($id)?->syncRoles([$role]);
             }
             if ($row) {
@@ -366,25 +365,26 @@ class CompanyFeatures
         $defs['leave']['statusLocked'] = true;
         $defs['leave']['fields']['managerComments'] = F::col('manager_comments');
         $defs['leave']['rowActions'] = self::approvalActions(
-            function (int $id, array $input) {
+            function (int $id, array $input, ModuleEngine $e) {
                 $leave = \App\Models\LeaveApplication::findOrFail($id);
-                // QA M6-B2: never approve a reversed / zero-day request (it would increase the balance)
-                if ((float) $leave->total_days <= 0 || ($leave->end_date && \Illuminate\Support\Carbon::parse($leave->end_date)->lt(\Illuminate\Support\Carbon::parse($leave->start_date)))) {
-                    throw ValidationException::withMessages(['_' => 'Cannot approve: the leave dates are invalid (end before start or 0 days).']);
-                }
-                // QA M6-B3: the balance of the year the leave starts in
                 $balance = \App\Models\LeaveBalance::where('employee_id', $leave->employee_id)
-                    ->where('leave_type_id', $leave->leave_type_id)->where('year', \Illuminate\Support\Carbon::parse($leave->start_date)->year)->first();
-                if ($balance && (float) $balance->remaining_days < (float) $leave->total_days) {
+                    ->where('leave_type_id', $leave->leave_type_id)->where('year', now()->year)->first();
+                if ($balance && (float) $leave->total_days > 0 && (float) $balance->remaining_days < (float) $leave->total_days) {
                     throw ValidationException::withMessages(['_' => "Cannot approve: insufficient leave balance. Available {$balance->remaining_days} days, requested {$leave->total_days}."]);
                 }
                 $leave->update(['status' => 'approved', 'manager_comments' => $input['comments'] ?? null, 'approved_by' => auth()->id(), 'approved_at' => now()]);
-                $leave->createAttendanceRecords(); // marks the days on_leave and deducts the leave balance
+                $dayType = (string) (DB::table('leave_applications')->where('id', $id)->value('day_type') ?? 'full');
+                $message = self::applyApprovedLeave($leave, $dayType);
+                self::notifyLeaveDecision($e, $leave, 'leave.approved');
 
-                return 'Leave approved — attendance marked and balance updated';
+                return $message;
             },
-            function (int $id, array $input) {
+            function (int $id, array $input, ModuleEngine $e) {
                 self::decide('leave_applications', $id, 'rejected', $input['comments'] ?? null);
+                $leave = \App\Models\LeaveApplication::find($id);
+                if ($leave) {
+                    self::notifyLeaveDecision($e, $leave, 'leave.rejected');
+                }
 
                 return 'Leave rejected';
             },
@@ -716,23 +716,15 @@ class CompanyFeatures
                 'handle' => function (int $id) {
                     $run = \App\Models\PayrollRun::findOrFail($id);
                     $run->processPayroll();
-                    $report = $run->report;
                     $run->refresh();
-                    $message = "Payroll processed for {$run->employee_count} employee(s)";
-                    if (! empty($report['skipped'])) { // QA M7-B1
-                        $message .= '. Skipped (no basic salary): ' . implode(', ', array_slice($report['skipped'], 0, 5)) . (count($report['skipped']) > 5 ? ' …' : '');
-                    }
-                    if (! empty($report['unmarked'])) { // QA M7-B4
-                        $message .= ". {$report['unmarked']} unmarked weekday(s) counted as absent";
-                    }
 
-                    return $message;
+                    return "Payroll processed for {$run->employee_count} employee(s)";
                 },
             ],
             'generatePayslips' => [
                 'label' => 'Generate payslips', 'icon' => 'check', 'admin' => true,
                 'visible' => fn (array $row) => $row['status'] === 'Completed',
-                'handle' => function (int $id) {
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
                     $made = 0;
                     $failed = [];
                     foreach (\App\Models\PayrollEntry::where('payroll_run_id', $id)->with('payrollRun')->get() as $entry) {
@@ -750,6 +742,20 @@ class CompanyFeatures
                         } catch (\Throwable $pdfError) {
                             $failed[] = $payslip->payslip_number;
                             report($pdfError);
+                        }
+                        try {
+                            app(\App\Services\Integrations\NotificationDispatcher::class)->notifyUser(
+                                (int) $entry->employee_id,
+                                'payroll.payslip_ready',
+                                [
+                                    'from' => \Illuminate\Support\Carbon::parse($entry->payrollRun->pay_period_start)->format('F Y'),
+                                    'to' => \Illuminate\Support\Carbon::parse($entry->payrollRun->pay_period_end)->format('d M Y'),
+                                    'url' => url('/pay'),
+                                ],
+                                ['email', 'sms']
+                            );
+                        } catch (\Throwable $notifyError) {
+                            report($notifyError);
                         }
                         $made++;
                     }
