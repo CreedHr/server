@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Api\ActiveRole;
 use App\Api\ApiContext;
 use App\Http\Controllers\Controller;
 use App\Models\User;
@@ -51,7 +52,10 @@ class AuthController extends Controller
             throw ValidationException::withMessages(['email' => 'Login is disabled for this account.']);
         }
 
-        $token = $user->createToken($data['device'] ?? 'spa')->plainTextToken;
+        $newToken = $user->createToken($data['device'] ?? 'spa');
+        // keep the role the person last used (per-user preference), without moving other sessions
+        ActiveRole::primeSession($user, $newToken->accessToken);
+        $token = $newToken->plainTextToken;
 
         if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'last_login_at')) {
             $user->forceFill(['last_login_at' => now()])->saveQuietly();
@@ -146,6 +150,24 @@ class AuthController extends Controller
     public function me(Request $request): JsonResponse
     {
         return response()->json(self::payloadFor($request->user()));
+    }
+
+    /**
+     * PUT /api/v1/auth/active-role { role }
+     *
+     * Switch the mode this account works in. The role must already be assigned to the user, come
+     * from the user's own company, and the account must be active. Employee mode additionally
+     * requires a linked employee profile. The choice is saved per user (re-login) and per token
+     * (other devices keep their own session), then the refreshed payload is returned.
+     */
+    public function setActiveRole(Request $request): JsonResponse
+    {
+        $data = $request->validate(['role' => 'required|string|max:100']);
+        $user = $request->user();
+
+        ActiveRole::apply($user, (string) $data['role']);
+
+        return response()->json(self::payloadFor($user));
     }
 
     /** POST /api/v1/auth/logout */
@@ -341,7 +363,12 @@ class AuthController extends Controller
                 'email' => $user->email,
                 'type' => $user->type,
                 'role' => $ctx->spaRole(),
-                'roleLabel' => $ctx->roleLabel(), // real role name: Manager, HR, Accountant…
+                'roleLabel' => $ctx->roleLabel(), // active role name: Manager, HR, Accountant…
+                // multi-role switching: home role, active role and everything selectable
+                'defaultRole' => (string) $user->type,
+                'activeRole' => $ctx->activeRole,
+                'roles' => ActiveRole::available($user),
+                'canClock' => ActiveRole::hasEmployeeProfile($user),
                 // absolute URL so mobile/web clients can show the photo directly
                 'avatar' => $user->avatar ? (str_starts_with($user->avatar, 'http') ? $user->avatar : url('storage/' . ltrim($user->avatar, '/'))) : null,
                 'lang' => $user->lang ?? 'en',

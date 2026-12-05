@@ -16,7 +16,7 @@ class PromotionSeeder extends Seeder
      */
     public function run(): void
     {
-        $faker = Faker::create();
+        $faker = Faker::create('en_IN');
         
         // Get all companies
         $companies = User::where('type', 'company')->get();

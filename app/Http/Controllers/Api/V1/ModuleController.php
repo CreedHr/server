@@ -53,8 +53,10 @@ class ModuleController extends Controller
             };
         }
         $pages['admin'] = $ctx->isSuperAdmin();
-        // clock in / out card: employees need clock-in-out on their role
-        $pages['clock'] = ! $ctx->isSuperAdmin() && (! $ctx->isEmployee() || $ctx->can(\App\Api\PermissionMap::CLOCK));
+        // clock in / out card: only for accounts with a real employee profile the server can
+        // record attendance against (the active role decides which permission set applies)
+        $pages['clock'] = $ctx->hasEmployeeProfile()
+            && (! $ctx->isEmployee() || $ctx->can(\App\Api\PermissionMap::CLOCK));
 
         return response()->json(['modules' => $out, 'pages' => $pages]);
     }

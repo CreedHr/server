@@ -19,7 +19,7 @@ class EmployeeSeeder extends Seeder
      */
     public function run(): void
     {
-        $faker = Faker::create();
+        $faker = Faker::create('en_IN');
 
         // Get all companies
         $companies = User::where('type', 'company')->get();
@@ -80,7 +80,8 @@ class EmployeeSeeder extends Seeder
 
                         // Contact Information
                         'address_line_1' => $faker->streetAddress,
-                        'address_line_2' => $faker->optional()->secondaryAddress,
+                        // en_IN has no secondaryAddress format; streetAddress exists in every locale
+                        'address_line_2' => $faker->optional()->streetAddress,
                         'city' => $faker->city,
                         'state' => $faker->state,
                         'country' => $faker->country,
@@ -105,7 +106,7 @@ class EmployeeSeeder extends Seeder
                     // Create employee documents
                     $this->createEmployeeDocuments($employeeUser, $company, $faker);
                 } catch (\Exception $e) {
-                    $this->command->error('Failed to create employee record for user: ' . $employeeUser->name . ' in company: ' . $company->name);
+                    $this->command->error('Failed to create employee record for user: ' . $employeeUser->name . ' in company: ' . $company->name . ' — ' . $e->getMessage());
                     continue;
                 }
             }

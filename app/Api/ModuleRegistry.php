@@ -163,8 +163,12 @@ class ModuleRegistry
                 if ($type !== 'superadmin' && ($type !== 'company' || $e->ctx->isSuperAdmin())) {
                     $row['type'] = $type;
                     $model = User::find($id);
-                    if ($model && ($role = Role::where('name', $type)->first())) {
-                        $model->syncRoles([$role]);
+                    $role = Role::where('name', $type)
+                        ->where(fn ($q) => $q->whereNull('created_by')->orWhereIn('created_by', $e->ctx->companyUserIds))
+                        ->first();
+                    if ($model && $role) {
+                        // multi-role: add the chosen role, keep the ones already assigned
+                        $model->assignRole($role);
                     }
                 }
             }
@@ -241,7 +245,30 @@ class ModuleRegistry
                 if ($missing) {
                     throw ValidationException::withMessages($missing);
                 }
-                $userId = $userCreate('employee')($userInput + ['role' => 'Employee'], $e);
+                // "Link existing user account": reuse the account instead of creating a new one
+                $accountId = null;
+                if (! $e->blank($input['account'] ?? null)) {
+                    $accountId = $e->resolveUser((string) $input['account'], 'account');
+                    if (DB::table('employees')->where('user_id', $accountId)->exists()) {
+                        throw ValidationException::withMessages(['account' => 'That user already has an employee profile.']);
+                    }
+                    if (DB::table('users')->where('id', $accountId)->whereIn('type', ['superadmin', 'company'])->exists()) {
+                        throw ValidationException::withMessages(['account' => 'The company owner account cannot be linked as an employee.']);
+                    }
+                }
+                if ($accountId) {
+                    $userId = $accountId;
+                    $linked = User::find($accountId);
+                    $employeeRole = Role::where('name', 'employee')
+                        ->where(fn ($q) => $q->whereNull('created_by')->orWhereIn('created_by', $e->ctx->companyUserIds))
+                        ->first();
+                    if ($linked && $employeeRole && ! $linked->hasRole('employee')) {
+                        // additive: the person's HR/Manager role is preserved
+                        $linked->assignRole($employeeRole);
+                    }
+                } else {
+                    $userId = $userCreate('employee')($userInput + ['role' => 'Employee'], $e);
+                }
                 $next = (int) DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)->count() + 1;
                 $prefix = 'EMP' . ($e->ctx->companyId ?? 0) . '-';
                 do {

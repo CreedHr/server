@@ -5,6 +5,7 @@ namespace App\Api;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Role;
 
@@ -84,6 +85,135 @@ class CompanyFeatures
         }
     }
 
+    // ------------------------------------------------------------------ multi-role & employee link
+
+    /** @return string[] role names from the multiselect "Additional roles" field */
+    private static function wantedRoleNames(array $input): array
+    {
+        $raw = (string) ($input['additionalRoles'] ?? '');
+
+        return array_values(array_unique(array_filter(array_map('trim', explode(',', $raw)))));
+    }
+
+    private static function wantsEmployee(array $input): bool
+    {
+        return in_array(F::normalize((string) ($input['alsoEmployee'] ?? 'no')), ['yes', 'true', '1', 'on'], true);
+    }
+
+    /**
+     * Replace the *extra* roles of a user with exactly the given set.
+     *
+     * addRole() is used for new roles and removeRole() only for the ones the administrator
+     * deselected; the home role (users.type) and the system roles are never touched.
+     */
+    private static function syncExtraRoles(ModuleEngine $e, ?User $user, string $value): void
+    {
+        if (! $user) {
+            return;
+        }
+        $available = self::companyRoles($e);
+        $targets = [];
+        foreach (array_filter(array_map('trim', explode(',', $value)), fn ($v) => $v !== '') as $name) {
+            $role = $available->first(fn ($r) => F::normalize((string) $r->name) === F::normalize($name)
+                || F::normalize((string) ($r->label ?: $r->name)) === F::normalize($name));
+            $role ??= self::resolveRole($e, $name);
+            // Employee is the lowest-privilege role, so granting it to someone is never an
+            // escalation — HR must be able to mark another staff member as "also an employee".
+            if ($role->name !== 'employee') {
+                self::assertCanGrant($e, $role);
+            }
+            $targets[$role->name] = $role;
+        }
+
+        $primary = (string) DB::table('users')->where('id', $user->id)->value('type');
+        $current = $user->roles()->pluck('name')->all();
+
+        foreach ($targets as $name => $role) {
+            if (! in_array($name, $current, true)) {
+                $user->assignRole($role);
+            }
+        }
+        foreach ($current as $name) {
+            if ($name === $primary || in_array($name, ['company', 'superadmin'], true) || isset($targets[$name])) {
+                continue;
+            }
+            $user->removeRole($name);
+            // never leave a session pointing at a role the account no longer holds
+            if (Schema::hasColumn('users', 'active_role')
+                && DB::table('users')->where('id', $user->id)->value('active_role') === $name) {
+                DB::table('users')->where('id', $user->id)->update(['active_role' => $primary]);
+            }
+        }
+
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+    }
+
+    /**
+     * Create or update the employees row linked to an existing user account and add the Employee
+     * role *additively*. Shared by "Employees → Add → Link existing user account" and
+     * "Users/Staff → Edit → Also an employee", so both routes produce exactly one profile.
+     */
+    public static function linkEmployeeProfile(ModuleEngine $e, User $user, array $input): void
+    {
+        $existing = DB::table('employees')->where('user_id', $user->id)->first();
+
+        $map = [
+            'department' => F::ref('departments', 'department_id'),
+            'designation' => F::ref('designations', 'designation_id'),
+            'location' => F::ref('branches', 'branch_id'),
+            'shift' => F::ref('shifts', 'shift_id', 'r.name', false),
+            'attendancePolicy' => F::ref('attendance_policies', 'attendance_policy_id', 'r.name', false),
+        ];
+        $row = [];
+        foreach ($map as $key => $spec) {
+            if (array_key_exists($key, $input) && ! $e->blank($input[$key])) {
+                $row[$spec['fk']] = $e->resolveRef($spec, (string) $input[$key], $key);
+            }
+        }
+        if (array_key_exists('joined', $input) && ! $e->blank($input['joined'])) {
+            $row['date_of_joining'] = $e->convert('employees', 'date_of_joining', $input['joined'], 'joined');
+        }
+        $code = trim((string) ($input['employeeCode'] ?? ''));
+        if ($code !== '') {
+            $clash = DB::table('employees')->where('employee_id', $code)
+                ->when($existing, fn ($q) => $q->where('id', '!=', $existing->id))->exists();
+            if ($clash) {
+                throw ValidationException::withMessages(['employeeCode' => "Employee ID {$code} is already in use."]);
+            }
+            $row['employee_id'] = $code;
+        }
+
+        if (! $existing) {
+            if (empty($row['department_id']) || empty($row['designation_id'])) {
+                throw ValidationException::withMessages([
+                    'department' => 'Department and designation are required to create the employee profile.',
+                ]);
+            }
+            self::assertPlanLimit($e, 'employees');
+            if (empty($row['employee_id'])) {
+                $next = (int) DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)->count() + 1;
+                $prefix = 'EMP' . ($e->ctx->companyId ?? 0) . '-';
+                do {
+                    $code = $prefix . str_pad((string) $next++, 4, '0', STR_PAD_LEFT);
+                } while (DB::table('employees')->where('employee_id', $code)->exists());
+                $row['employee_id'] = $code;
+            }
+            $row['employment_type'] = 'Full time';
+            DB::table('employees')->insert($e->autofill('employees', $row + ['user_id' => $user->id]));
+        } elseif ($row) {
+            DB::table('employees')->where('id', $existing->id)->update($row + ['updated_at' => now()]);
+        }
+
+        // Employee is the lowest-privilege role and is only added, never swapped for the home role.
+        // Granting it is therefore not an escalation (and HR needs to be able to link itself).
+        $employeeRole = self::companyRoles($e)->first(fn ($r) => $r->name === 'employee');
+        if ($employeeRole && ! $user->hasRole('employee')) {
+            $user->assignRole($employeeRole);
+        }
+
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+    }
+
     /** Option labels of a tenant-scoped table (for server form selects / suggestions). */
     private static function labels(string $table, string $label = 'name'): \Closure
     {
@@ -158,20 +288,43 @@ class CompanyFeatures
     }
 
     /** Approve / Reject actions with manager comments, run through `$approve` / `$reject`. */
-    private static function approvalActions(\Closure $approve, \Closure $reject, string $pending = 'Pending', string $comments = 'Manager comments'): array
+    private static function approvalActions(\Closure $approve, \Closure $reject, string $pending = 'Pending', string $comments = 'Manager comments', ?string $selfTable = null): array
     {
         $visible = fn (array $row) => $row['status'] === $pending;
+
+        // Separation of duties: a request that belongs to the approver's own employee record is
+        // never approved/rejected by them. The check runs before the business handler; another
+        // authorised approver still sees and can decide the request normally.
+        $guard = function (int $id, array $input, ModuleEngine $e) use ($selfTable): void {
+            if ($selfTable === null) {
+                return;
+            }
+            $owner = DB::table($selfTable)->where('id', $id)->value('employee_id');
+            if ($owner !== null && (int) $owner === (int) $e->ctx->user->id) {
+                throw ValidationException::withMessages([
+                    '_' => 'You cannot approve or reject your own request. Ask another approver.',
+                ]);
+            }
+        };
 
         return [
             'approve' => [
                 'label' => 'Approve', 'icon' => 'check', 'tone' => 'primary', 'admin' => true, 'visible' => $visible,
                 'fields' => [F::field('comments', $comments, 'textarea')],
-                'handle' => $approve,
+                'handle' => function (int $id, array $input, ModuleEngine $e) use ($approve, $guard) {
+                    $guard($id, $input, $e);
+
+                    return $approve($id, $input, $e);
+                },
             ],
             'reject' => [
                 'label' => 'Reject', 'icon' => 'x', 'tone' => 'danger', 'admin' => true, 'visible' => $visible,
                 'fields' => [F::field('comments', $comments, 'textarea')],
-                'handle' => $reject,
+                'handle' => function (int $id, array $input, ModuleEngine $e) use ($reject, $guard) {
+                    $guard($id, $input, $e);
+
+                    return $reject($id, $input, $e);
+                },
             ],
         ];
     }
@@ -226,11 +379,39 @@ class CompanyFeatures
         $roleLabel = "coalesce((select coalesce(r.label, r.name) from model_has_roles m join roles r on r.id = m.role_id where m.model_id = t.id and m.model_type like '%User' limit 1), initcap(t.type))";
         $defs['users']['fields']['role'] = F::expr($roleLabel);
         $defs['staff']['fields']['role'] = F::expr($roleLabel);
+        // every role the account holds besides its home role (comma list, editable multiselect)
+        $extraRoles = "coalesce((select string_agg(r.name, ', ' order by r.name) from model_has_roles m join roles r on r.id = m.role_id where m.model_id = t.id and m.model_type like '%User' and r.name <> t.type), '')";
+        $hasProfile = "case when exists(select 1 from employees e where e.user_id = t.id) then 'Yes' else 'No' end";
+        foreach (['users', 'staff'] as $key) {
+            $defs[$key]['fields']['additionalRoles'] = F::expr($extraRoles, null, true);
+            $defs[$key]['fields']['alsoEmployee'] = F::expr($hasProfile, null, true);
+        }
+
+        $roleChoices = fn (ModuleEngine $e) => self::companyRoles($e)
+            ->map(fn ($r) => ['value' => $r->name, 'label' => $r->label ?: $r->name])->values()->all();
 
         $userForm = [
             F::field('name', 'Name', 'text', ['required' => true]),
             F::field('email', 'Email', 'email', ['required' => true]),
-            F::field('role', 'Role', 'select', ['required' => true, 'options' => fn (ModuleEngine $e) => self::companyRoles($e)->map(fn ($r) => $r->label ?: $r->name)->all()]),
+            F::field('role', 'Primary role', 'select', [
+                'required' => true,
+                'options' => fn (ModuleEngine $e) => self::companyRoles($e)->map(fn ($r) => $r->label ?: $r->name)->all(),
+                'help' => 'The account\'s home role. Extra roles are added below and do not replace it.',
+            ]),
+            F::field('additionalRoles', 'Additional roles', 'multiselect', [
+                'choices' => $roleChoices,
+                'help' => 'Roles this person may switch to without signing in again. Each keeps its own permissions while it is active.',
+            ]),
+            F::field('alsoEmployee', 'Also an employee', 'switch', [
+                'help' => 'Creates the linked employee profile (clock in/out, leave) and adds the Employee role. Turning this off never deletes an existing profile — use "Unlink employee profile" for that.',
+            ]),
+            F::field('department', 'Department', 'text', ['options' => self::labels('departments'), 'showIf' => ['alsoEmployee' => 'Yes']]),
+            F::field('designation', 'Designation', 'text', ['options' => self::labels('designations'), 'showIf' => ['alsoEmployee' => 'Yes']]),
+            F::field('location', 'Branch', 'text', ['options' => self::labels('branches'), 'showIf' => ['alsoEmployee' => 'Yes']]),
+            F::field('shift', 'Shift', 'select', ['options' => self::labels('shifts'), 'showIf' => ['alsoEmployee' => 'Yes']]),
+            F::field('attendancePolicy', 'Attendance policy', 'select', ['options' => self::labels('attendance_policies'), 'showIf' => ['alsoEmployee' => 'Yes']]),
+            F::field('employeeCode', 'Employee ID', 'text', ['showIf' => ['alsoEmployee' => 'Yes'], 'help' => 'Leave blank to generate one.']),
+            F::field('joined', 'Date of joining', 'date', ['showIf' => ['alsoEmployee' => 'Yes']]),
             F::field('password', 'Password', 'password', ['required' => 'create', 'mode' => 'create', 'help' => 'At least 8 characters. Use "Reset password" later to change it.']),
             $statusSelect(['Active', 'Inactive'], 'Active'),
         ];
@@ -257,7 +438,17 @@ class CompanyFeatures
             $user->status = F::normalize((string) ($input['status'] ?? 'active')) === 'inactive' ? 'inactive' : 'active';
             $user->created_by = $e->ctx->companyId ?? $e->ctx->user->id;
             $user->save();
-            $user->syncRoles([$role]);
+            // additive assignment: assignRole() never removes the role that is already there
+            $user->assignRole($role);
+            if (Schema::hasColumn('users', 'active_role')) {
+                DB::table('users')->where('id', $user->id)->update(['active_role' => $role->name]);
+            }
+            if ($extra = self::wantedRoleNames($input)) {
+                self::syncExtraRoles($e, $user, implode(', ', $extra));
+            }
+            if (self::wantsEmployee($input)) {
+                self::linkEmployeeProfile($e, $user, $input);
+            }
 
             return $user->id;
         };
@@ -276,15 +467,34 @@ class CompanyFeatures
             if (! empty($input['status'])) {
                 $row['status'] = F::normalize((string) $input['status']) === 'inactive' ? 'inactive' : 'active';
             }
-            if (! empty($input['role'])) {
+            $model = User::find($id);
+            if (! empty($input['role']) && $model) {
                 $role = self::resolveRole($e, (string) $input['role']);
                 self::assertCanGrant($e, $role);
                 $row['type'] = $role->name;
-                User::find($id)?->syncRoles([$role]);
+                // add the new home role, keep every other assigned role
+                $model->assignRole($role);
             }
             if ($row) {
                 DB::table('users')->where('id', $id)->update($row + ['updated_at' => now()]);
             }
+            if (isset($row['type']) && Schema::hasColumn('users', 'active_role')) {
+                // a session must never point at a role the account no longer holds
+                $active = DB::table('users')->where('id', $id)->value('active_role');
+                if ($active && ! DB::table('model_has_roles as m')->join('roles as r', 'r.id', '=', 'm.role_id')
+                    ->where('m.model_id', $id)->where('m.model_type', 'like', '%User')->where('r.name', $active)->exists()) {
+                    DB::table('users')->where('id', $id)->update(['active_role' => $row['type']]);
+                }
+            }
+            if ($model) {
+                if (array_key_exists('additionalRoles', $input)) {
+                    self::syncExtraRoles($e, $model->fresh(), (string) $input['additionalRoles']);
+                }
+                if (self::wantsEmployee($input)) {
+                    self::linkEmployeeProfile($e, $model->fresh() ?? $model, $input);
+                }
+            }
+            app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
         };
         $accountActions = [
             'resetPassword' => [
@@ -315,11 +525,49 @@ class CompanyFeatures
                 },
             ],
         ];
+        // Safe unlink: removing an employee profile is explicit, confirmed and refuses to run
+        // while attendance/leave/payroll history still points at it.
+        $unlinkEmployee = [
+            'unlinkEmployee' => [
+                'label' => 'Unlink employee profile', 'icon' => 'x', 'tone' => 'danger', 'admin' => true,
+                'confirm' => 'Remove the employee profile linked to this account? The user account and their roles stay.',
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
+                    $profile = DB::table('employees')->where('user_id', $id)->first();
+                    if (! $profile) {
+                        throw ValidationException::withMessages(['_' => 'This user has no employee profile.']);
+                    }
+                    $dependents = 0;
+                    foreach (['attendance_records', 'leave_applications', 'leave_balances', 'wfh_application',
+                        'attendance_regularizations', 'time_entries', 'employee_salaries', 'payroll_entries', 'payslips'] as $table) {
+                        if (Schema::hasTable($table) && Schema::hasColumn($table, 'employee_id')) {
+                            $dependents += DB::table($table)->where('employee_id', $id)->count();
+                        }
+                    }
+                    if ($dependents > 0) {
+                        throw ValidationException::withMessages([
+                            '_' => "This profile still has {$dependents} attendance/leave/payroll record(s). Deactivate the account instead of unlinking it.",
+                        ]);
+                    }
+                    DB::table('employees')->where('id', $profile->id)->delete();
+                    $user = User::find($id);
+                    if ($user && $user->hasRole('employee')) {
+                        $user->removeRole('employee');
+                    }
+                    if (Schema::hasColumn('users', 'active_role')
+                        && DB::table('users')->where('id', $id)->value('active_role') === 'employee') {
+                        DB::table('users')->where('id', $id)->update(['active_role' => DB::table('users')->where('id', $id)->value('type')]);
+                    }
+                    app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+
+                    return 'Employee profile unlinked — the account and its other roles were kept.';
+                },
+            ],
+        ];
         foreach (['users', 'staff'] as $key) {
             $defs[$key]['form'] = $userForm;
             $defs[$key]['create'] = $userCreate;
             $defs[$key]['update'] = $userUpdate;
-            $defs[$key]['rowActions'] = $accountActions;
+            $defs[$key]['rowActions'] = $accountActions + $unlinkEmployee;
         }
 
         // ---------------------------------------------------------------- employees (full profile)
@@ -329,6 +577,17 @@ class CompanyFeatures
         $defs['employees']['fields']['shift'] = F::ref('shifts', 'shift_id', 'r.name', false);
         $defs['employees']['fields']['attendancePolicy'] = F::ref('attendance_policies', 'attendance_policy_id', 'r.name', false);
         $defs['employees']['form'] = [
+            F::field('account', 'Link existing user account', 'select', [
+                'mode' => 'create',
+                'options' => function (ModuleEngine $e) {
+                    return DB::table('users')
+                        ->whereIn('id', $e->ctx->companyUserIds)
+                        ->whereNotIn('type', ['superadmin', 'company'])
+                        ->whereNotExists(fn ($q) => $q->select(DB::raw(1))->from('employees as e')->whereColumn('e.user_id', 'users.id'))
+                        ->orderBy('name')->limit(500)->pluck('name')->all();
+                },
+                'help' => 'Optional. Reuse an existing account (for example an HR user who is also an employee) instead of creating a new one.',
+            ]),
             F::field('name', 'Full name', 'text', ['required' => true]),
             F::field('email', 'Email', 'email', ['required' => true]),
             F::field('password', 'Password', 'password', ['mode' => 'create', 'help' => 'Optional. Blank = a random password; set one later with "Reset password".']),
@@ -388,6 +647,7 @@ class CompanyFeatures
 
                 return 'Leave rejected';
             },
+            'Pending', 'Manager comments', 'leave_applications',
         );
 
         $defs['wfh']['statusLocked'] = true;
@@ -407,6 +667,7 @@ class CompanyFeatures
 
                 return 'WFH rejected';
             },
+            'Pending', 'Manager comments', 'wfh_application',
         );
 
         $defs['attendanceRegularizations']['statusLocked'] = true;
@@ -423,12 +684,14 @@ class CompanyFeatures
 
                 return 'Regularization rejected';
             },
+            'Pending', 'Manager comments', 'attendance_regularizations',
         );
 
         $defs['timeEntries']['statusLocked'] = true;
         $defs['timeEntries']['rowActions'] = self::approvalActions(
             fn (int $id, array $input) => tap('Time entry approved', fn () => self::decide('time_entries', $id, 'approved', $input['comments'] ?? null)),
             fn (int $id, array $input) => tap('Time entry rejected', fn () => self::decide('time_entries', $id, 'rejected', $input['comments'] ?? null)),
+            'Pending', 'Manager comments', 'time_entries',
         );
 
         $defs['leaveBalances']['fields']['carriedForward'] = F::num('carried_forward');

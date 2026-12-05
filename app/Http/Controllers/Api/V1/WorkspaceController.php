@@ -310,12 +310,10 @@ class WorkspaceController extends Controller
 
     private static function hasEmployeeProfile($user): bool
     {
-        if (in_array($user->type, ['superadmin', 'super admin', 'company'], true)) {
-            return false;
-        }
-
-        // employees always clock in; HR / managers / custom roles only when they also have an employee profile
-        return $user->type === 'employee' || DB::table('employees')->where('user_id', $user->id)->exists();
+        // Attendance is gated by an actual employee profile, not by the role name: an HR user who
+        // is also an employee can clock in, an HR user without a profile cannot (and is never
+        // shown an enabled clock button). Company owners / super admins have no profile.
+        return \App\Api\ActiveRole::hasEmployeeProfile($user);
     }
 
     public function clockIn(Request $request): JsonResponse

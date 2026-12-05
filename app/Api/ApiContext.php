@@ -13,11 +13,18 @@ use Illuminate\Support\Facades\DB;
  *   company    – company owner ("Company Admin" in the SPA)
  *   staff      – hr / manager / any custom company role ("HR" in the SPA): everything is
  *                checked against the role's spatie permissions (PermissionMap)
- *   employee   – users of type `employee`: self-service only (own records)
+ *   employee   – self-service only (own records)
+ *
+ * Multi-role: the tier is derived from the user's *active* role (ActiveRole), not directly from
+ * users.type. When no active role is stored the legacy users.type decides, so existing accounts
+ * behave exactly as before. Permissions are read from that one role only — the permissions of the
+ * other roles the person also holds are not combined while another role is active.
  */
 class ApiContext
 {
     public readonly User $user;
+    /** The role name currently in use (users.active_role, this session's token, or users.type). */
+    public readonly string $activeRole;
     public readonly string $tier;
     public readonly ?int $companyId;
     /** @var int[] the company user id plus every user it created */
@@ -26,7 +33,8 @@ class ApiContext
     public function __construct(User $user)
     {
         $this->user = $user;
-        $this->tier = self::tierOf($user);
+        $this->activeRole = ActiveRole::effective($user);
+        $this->tier = ActiveRole::tier($this->activeRole);
         $this->companyId = $this->tier === 'superadmin' ? null : (companyId($user->id) ?? $user->id);
         $this->companyUserIds = $this->companyId === null
             ? []
@@ -38,12 +46,7 @@ class ApiContext
 
     public static function tierOf(User $user): string
     {
-        return match ($user->type) {
-            'superadmin' => 'superadmin',
-            'company' => 'company',
-            'employee' => 'employee',
-            default => 'staff', // hr, manager, custom roles (users.type = role name)
-        };
+        return ActiveRole::tier(ActiveRole::effective($user));
     }
 
     /** Role label used by the React SPA's permission matrix. */
@@ -57,11 +60,9 @@ class ApiContext
         };
     }
 
-    /** The user's real role label (e.g. "Manager", "HR", "Accountant") for display. */
+    /** The user's *active* role label (e.g. "Manager", "HR", "Accountant") for display. */
     public function roleLabel(): string
     {
-        // tier labels are authoritative for the built-in accounts; only custom roles and
-        // staff roles carry a meaningful row in model_has_roles
         if ($this->tier === 'superadmin') {
             return 'Super Admin';
         }
@@ -69,8 +70,12 @@ class ApiContext
             return 'Company Admin';
         }
 
-        $role = DB::table('model_has_roles as m')->join('roles as r', 'r.id', '=', 'm.role_id')
-            ->where('m.model_id', $this->user->id)->where('m.model_type', 'like', '%User')->first(['r.label', 'r.name']);
+        $role = DB::table('roles as r')
+            ->join('model_has_roles as m', 'm.role_id', '=', 'r.id')
+            ->where('m.model_id', $this->user->id)
+            ->where('m.model_type', 'like', '%User')
+            ->where('r.name', $this->activeRole)
+            ->first(['r.label', 'r.name']);
 
         if (! $role) {
             return $this->tier === 'employee' ? 'Employee' : $this->spaRole();
@@ -85,22 +90,33 @@ class ApiContext
     /** @var array<string, true>|null */
     private ?array $permissionNames = null;
 
-    /** Does the user hold any of these spatie permissions? Company owners and super admins always do. */
+    /** Does the *active* role hold any of these spatie permissions? Company owners and super admins always do. */
     public function can(string|array $permissions): bool
     {
         if ($this->tier === 'company' || $this->tier === 'superadmin') {
             return true;
         }
         if ($this->permissionNames === null) {
-            // One query for the names (via roles + direct); getAllPermissions() hydrated every
-            // permission model onto the user on each request.
             $uid = $this->user->id;
-            $viaRoles = DB::table('model_has_roles as m')->join('role_has_permissions as rp', 'rp.role_id', '=', 'm.role_id')
+            $viaRoles = DB::table('model_has_roles as m')
+                ->join('role_has_permissions as rp', 'rp.role_id', '=', 'm.role_id')
                 ->join('permissions as p', 'p.id', '=', 'rp.permission_id')
-                ->where('m.model_id', $uid)->where('m.model_type', 'like', '%User')->pluck('p.name');
+                ->where('m.model_id', $uid)->where('m.model_type', 'like', '%User');
+
+            // Only the active role counts. If it has no spatie row (legacy data) keep the old
+            // union of assigned roles so no existing account loses access.
+            $activeRoleIds = DB::table('model_has_roles as m')
+                ->join('roles as r', 'r.id', '=', 'm.role_id')
+                ->where('m.model_id', $uid)->where('m.model_type', 'like', '%User')
+                ->where('r.name', $this->activeRole)
+                ->pluck('r.id');
+            if ($activeRoleIds->isNotEmpty()) {
+                $viaRoles->whereIn('m.role_id', $activeRoleIds);
+            }
+
             $direct = DB::table('model_has_permissions as m')->join('permissions as p', 'p.id', '=', 'm.permission_id')
                 ->where('m.model_id', $uid)->where('m.model_type', 'like', '%User')->pluck('p.name');
-            $this->permissionNames = array_fill_keys($viaRoles->merge($direct)->all(), true);
+            $this->permissionNames = array_fill_keys($viaRoles->pluck('p.name')->merge($direct)->unique()->all(), true);
         }
         foreach ((array) $permissions as $permission) {
             if ($permission !== null && isset($this->permissionNames[$permission])) {
@@ -130,5 +146,11 @@ class ApiContext
     public function isTenantAdmin(): bool
     {
         return $this->tier === 'company' || $this->tier === 'staff';
+    }
+
+    /** Attendance is only recorded for accounts that actually have an employee profile. */
+    public function hasEmployeeProfile(): bool
+    {
+        return ActiveRole::hasEmployeeProfile($this->user);
     }
 }

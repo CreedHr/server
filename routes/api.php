@@ -63,6 +63,7 @@ Route::prefix('v1')->group(function () {
     // session routes stay reachable so the app can show "plan expired" and let users sign out
     Route::middleware('auth:sanctum')->group(function () {
         Route::get('auth/me', [AuthController::class, 'me']);
+        Route::put('auth/active-role', [AuthController::class, 'setActiveRole']);
         Route::post('auth/logout', [AuthController::class, 'logout']);
         Route::patch('auth/password', [AuthController::class, 'password']);
         Route::post('auth/confirm-password', [AuthController::class, 'confirmPassword']);

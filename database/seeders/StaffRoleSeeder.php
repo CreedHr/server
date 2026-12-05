@@ -16,7 +16,7 @@ class StaffRoleSeeder extends Seeder
      */
     public function run(): void
     {
-        $faker = Faker::create();
+        $faker = Faker::create('en_IN');
         
         // Get all company users
         $companyUsers = User::where('type', 'company')->get();

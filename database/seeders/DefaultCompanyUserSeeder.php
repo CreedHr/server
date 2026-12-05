@@ -13,7 +13,7 @@ class DefaultCompanyUserSeeder extends Seeder
 {
     public function run(): void
     {
-        $faker = Faker::create();
+        $faker = Faker::create('en_IN');
         $companies = User::where('type', 'company')->get();
 
         if ($companies->isEmpty()) {
