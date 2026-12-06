@@ -992,6 +992,58 @@ class ModuleEngine
     // ------------------------------------------------------------------ meta
 
     /** Option lists, statuses and allowed actions for the SPA form/table of this module. */
+    /**
+     * Select options for one writable field. Safe to call from a form-option closure: unlike
+     * meta() it never resolves the module's whole meta payload (which would recurse).
+     */
+    public function optionValues(string $key): array
+    {
+        $spec = $this->def['fields'][$key] ?? null;
+        if (! $spec) {
+            return [];
+        }
+
+        switch ($spec['kind']) {
+            case 'ref':
+                $q = DB::table("{$spec['table']} as r");
+                $this->applyTenantScope($q, $spec['table'], 'r');
+                if (SchemaCache::hasColumn($spec['table'], 'deleted_at')) {
+                    $q->whereNull('r.deleted_at');
+                }
+
+                return $q->selectRaw("({$spec['label']})::text as label")->orderBy('label')
+                    ->limit(300)->pluck('label')->filter()->unique()->values()->all();
+            case 'user':
+                $q = DB::table('users')->where('type', '!=', 'superadmin');
+                if (! $this->ctx->isSuperAdmin()) {
+                    $q->whereIn('id', $this->ctx->companyUserIds);
+                }
+
+                return $q->orderBy('name')->limit(500)->pluck('name')->values()->all();
+            case 'bool':
+                return $spec['labels'];
+            case 'col':
+                $values = $this->allowedValues($spec);
+
+                return $values === null ? [] : array_map([F::class, 'humanize'], $values);
+            default:
+                return [];
+        }
+    }
+
+    /** Allowed status labels for this module (same list meta() exposes as `statuses`). */
+    public function statusValues(): array
+    {
+        $s = $this->def['status'];
+
+        return array_values(match ($s['kind']) {
+            'bool' => $s['labels'],
+            'const' => [$s['value']],
+            'expr' => $s['labels'],
+            default => array_map([F::class, 'humanize'], $s['values'] ?? SchemaCache::enum($this->table(), $s['col']) ?? []),
+        });
+    }
+
     public function meta(): array
     {
         $options = [];

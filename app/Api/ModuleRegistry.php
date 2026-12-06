@@ -784,9 +784,9 @@ class ModuleRegistry
                     F::field('phone', 'Phone', 'text'),
                     F::field('role', 'Current position', 'text'),
                     F::field('experience', 'Experience (years)', 'number'),
-                    F::field('source', 'Source', 'select', ['options' => fn (ModuleEngine $e) => $e->meta()['options']['source'] ?? []]),
-                    F::field('stage', 'Stage', 'select', ['options' => fn (ModuleEngine $e) => $e->meta()['statuses']]),
-                    F::field('status', 'Status', 'select', ['options' => fn (ModuleEngine $e) => $e->meta()['statuses']]),
+                    F::field('source', 'Source', 'select', ['options' => fn (ModuleEngine $e) => $e->optionValues('source')]),
+                    F::field('stage', 'Stage', 'select', ['options' => fn (ModuleEngine $e) => $e->statusValues()]),
+                    F::field('status', 'Status', 'select', ['options' => fn (ModuleEngine $e) => $e->statusValues()]),
                 ],
                 'status' => F::statusCol(),
                 'derive' => function (array $row, array $input, bool $creating) {
@@ -861,7 +861,7 @@ class ModuleRegistry
                         // default pipeline + first stage so the application is usable in the board
                         $row['pipeline_id'] ??= DB::table('hiring_pipelines')->whereIn('created_by', $e->ctx->companyUserIds)->orderBy('id')->value('id');
                         $row['current_stage_id'] ??= $row['pipeline_id']
-                            ? DB::table('pipeline_stages')->where('pipeline_id', $row['pipeline_id'])->orderBy('sequence_number')->value('id')
+                            ? DB::table('pipeline_stages')->where('pipeline_id', $row['pipeline_id'])->orderBy('sort_order')->value('id')
                             : null;
                     }
                     if (($row['status'] ?? null) === 'Hired' && empty($row['hired_at'])) {

@@ -289,3 +289,78 @@ module tables.
    crash fix) and invalidate `/index.html`.
 5. Optional: refresh the two stale docs (5.4); point tracking e-mails at an HTML careers page
    if one is hosted (today they point at the JSON API endpoint).
+
+---
+
+## 10. Module-wide API test run (2026-12-06, after the audit)
+
+Setup: scratch database `careercreedhrms_modtest` (`migrate:fresh --seed` +
+`db:seed --class=CompanyModuleDataSeeder`), `php artisan serve` on `127.0.0.1:8011`,
+bearer tokens from `POST /api/v1/auth/login` for `company@example.com`,
+`employee@example.com` and `superadmin@example.com`. Writes went only to the scratch
+database; it was dropped afterwards.
+
+### 10.1 Coverage
+
+* **95 modules** (everything `GET /api/v1/modules` exposes), per module: list
+  (`pageSize=5`), `meta`, `show` of the first row, `search` filter.
+* **Create → show → update → delete** exercised on every module that allows writes
+  (≈60 modules), using payloads built from each module's `meta.fields`.
+* Read-only pass over all 95 modules as **super admin**.
+* Access checks: anonymous `401`, unknown module `404`, employee vs. company vs.
+  platform-only modules.
+
+### 10.2 Result
+
+* `GET /modules`, list/meta/show/search: **200 for all 95 modules**, for company and
+  super admin (`0 failures`).
+* Create/update/delete: succeeded on the modules that permit writes and received valid
+  data. The remaining modules correctly returned validation/business errors instead of
+  succeeding, e.g. Free-plan 2-user cap (`staff`, `users`), duplicate active salary
+  (`employeeSalaries`), duplicate `employee+program` / `meeting+name` / document
+  acknowledgment, meeting end before start, document `version` > 10 chars, leave on a
+  weekend, regularisation of a future date, payout with zero balance, second pending plan
+  request, and platform-only modules (`companies`, `coupons`, `customPages`,
+  `permissions`) returning `403` to a company account by design.
+
+### 10.3 Role switching
+
+Verified on the live API:
+
+* `company@example.com` → `company`; `employee@example.com` → `employee` (`canClock=true`);
+  `superadmin@example.com` → `superadmin` (the single platform role cannot be switched, `403`).
+* A temporary account holding **employee + hr** was created in the scratch DB:
+  `roles=[employee,hr]`, default `activeRole=employee`, `employees.create=false`,
+  `pages.clock=true`; `PUT /auth/active-role {"role":"hr"}` → `200`, `/auth/me` reports
+  `activeRole=hr` and `role=HR`, `employees.create=true`, dashboard `200`; switching back
+  restores the employee permissions. Unassigned (`manager`) and unknown roles are rejected
+  (`422`) and the active role stays unchanged.
+* Permission isolation holds: an employee is refused `/modules/users` (`403`);
+  HR can manage employees but still lacks user-account permission, so `/modules/users`
+  stays `403` for HR as seeded.
+
+### 10.4 Bugs found and fixed in this run
+
+1. **`pipeline_stages` ordering** — creating an application did
+   `orderBy('sequence_number')`, but the column is `sort_order`
+   (`Modules/Recruitment` migration), so `POST /modules/applications` returned `500`
+   `column "sequence_number" does not exist`. Fixed in `app/Api/ModuleRegistry.php`;
+   application create/show/delete now work.
+2. **`GET /modules/recruitment/meta` exhausted 512 MB** — the module's form-option
+   closures called `$e->meta()` from inside `meta()`, recursing infinitely (500 after
+   ~25 s). Added `ModuleEngine::optionValues()` / `statusValues()` and pointed the three
+   `recruitment` form fields at them. The endpoint now answers `200` in ~0.6 s with the
+   expected source/stage/status options.
+
+### 10.5 Automated tests
+
+* Full suite after the route fix: **26 passed / 38 failed** — all 38 failures are the
+  obsolete web-UI tests listed in §5.2; none are module/API tests.
+* After the two fixes above:
+  `php artisan test --filter='RoleSwitchingTest|RecruitmentNotificationTest|Recruitment'`
+  → **23 passed (119 assertions)**, including all 13 role-switching tests.
+
+### 10.6 Not verified here
+
+* No browser UI run: module screens were validated through their HTTP API only.
+* AWS/CloudFront, deployment and production data were not touched.
