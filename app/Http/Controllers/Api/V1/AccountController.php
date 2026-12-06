@@ -3,6 +3,10 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Api\ApiContext;
+use App\Api\AuditLog;
+use App\Api\FieldAccess;
+use App\Api\FormConfig;
+use App\Api\ModuleRegistry;
 use App\Http\Controllers\Controller;
 use App\Models\Payslip;
 use App\Models\ReferralSetting;
@@ -121,7 +125,7 @@ class AccountController extends Controller
     private function validateRole(Request $request, ApiContext $ctx, ?Role $role = null): array
     {
         $data = $request->validate([
-            'label' => 'required|string|max:100',
+            'label' => ['required', 'string', 'max:100', 'not_regex:/,/'],
             'description' => 'nullable|string|max:500',
             'permissions' => 'array',
             'permissions.*' => 'string',
@@ -164,6 +168,7 @@ class AccountController extends Controller
         $role->created_by = $ctx->user->id;
         $role->save();
         $role->syncPermissions($allowed);
+        AuditLog::record('created', 'roles', $role->id, "Created role {$role->label}", ['permissions' => [null, implode(', ', $allowed)]]);
 
         return response()->json($this->roleJson($role->fresh('permissions')), 201);
     }
@@ -179,6 +184,7 @@ class AccountController extends Controller
         $this->assertNotAbove($ctx, $role);
         [$data, $slug, $allowed] = $this->validateRole($request, $ctx, $role);
         $oldName = $role->name;
+        $oldPermissions = $role->permissions->pluck('name')->all();
         $role->name = $slug;
         $role->label = $data['label'];
         $role->description = $data['description'] ?? null;
@@ -189,6 +195,13 @@ class AccountController extends Controller
             DB::table('users')->whereIn('id', $ids)->where('type', $oldName)->update(['type' => $slug]);
         }
         app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+        $added = array_values(array_diff($allowed, $oldPermissions));
+        $removed = array_values(array_diff($oldPermissions, $allowed));
+        AuditLog::record('updated', 'roles', $role->id, "Updated role {$role->label}", array_filter([
+            'name' => $oldName !== $slug ? [$oldName, $slug] : null,
+            'permissionsAdded' => $added ? [null, implode(', ', $added)] : null,
+            'permissionsRemoved' => $removed ? [implode(', ', $removed), null] : null,
+        ]));
 
         return response()->json($this->roleJson($role->fresh('permissions')));
     }
@@ -205,9 +218,87 @@ class AccountController extends Controller
         if (DB::table('model_has_roles')->where('role_id', $role->id)->exists()) {
             throw ValidationException::withMessages(['_' => 'Users still have this role. Give them another role first.']);
         }
+        $label = $role->label ?: $role->name;
         $role->delete();
+        AuditLog::record('deleted', 'roles', $id, "Deleted role {$label}");
 
         return response()->json(null, 204);
+    }
+
+    // ------------------------------------------------------------------ field-level access
+
+    /** Modules whose fields can be restricted per role: key => title + fields (built-in + custom). */
+    private function fieldCatalog(ApiContext $ctx): array
+    {
+        $out = [];
+        foreach (FormConfig::modules() as $key => $title) {
+            $def = ModuleRegistry::get($key);
+            $fields = [];
+            $labels = $def['formConfig']['labels'] ?? [];
+            foreach ($def['fields'] as $field => $spec) {
+                if (($spec['kind'] ?? '') === 'none') {
+                    continue;
+                }
+                $fields[] = ['key' => $field, 'label' => $labels[$field] ?? Str::headline($field)];
+            }
+            $fields[] = ['key' => 'status', 'label' => 'Status'];
+            foreach (FormConfig::customFields($ctx->companyId, $key, false) as $custom) {
+                $fields[] = ['key' => $custom['key'], 'label' => $custom['label'] . ' (custom)'];
+            }
+            $out[] = ['module' => $key, 'title' => $title, 'fields' => $fields];
+        }
+
+        return $out;
+    }
+
+    /** GET /roles/{id}/field-access → { modules: [{module,title,fields}], access: {module: {field: read|hidden}} } */
+    public function fieldAccess(Request $request, int $id): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        $this->assertAdmin($ctx, ['manage-roles', 'view-roles']);
+        $role = $this->rolesQuery($ctx)->findOrFail($id);
+
+        return response()->json(['modules' => $this->fieldCatalog($ctx), 'access' => (object) FieldAccess::forRole($role->id)]);
+    }
+
+    /** PUT /roles/{id}/field-access { module, fields: {field: edit|read|hidden} } */
+    public function saveFieldAccess(Request $request, int $id): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        $this->assertAdmin($ctx, 'edit-roles');
+        $role = $this->rolesQuery($ctx)->findOrFail($id);
+        if (in_array($role->name, self::SYSTEM_ROLES, true)) {
+            throw ValidationException::withMessages(['module' => 'System roles always have full access.']);
+        }
+        $this->assertNotAbove($ctx, $role);
+        $data = $request->validate([
+            'module' => 'required|string|max:60',
+            'fields' => 'present|array',
+            'fields.*' => 'in:edit,read,hidden',
+        ]);
+        $catalog = collect($this->fieldCatalog($ctx))->firstWhere('module', $data['module']);
+        if (! $catalog) {
+            throw ValidationException::withMessages(['module' => 'Field access cannot be configured for this module.']);
+        }
+        $known = array_column($catalog['fields'], 'key');
+        $unknown = array_diff(array_keys($data['fields']), $known);
+        if ($unknown) {
+            throw ValidationException::withMessages(['fields' => 'Unknown fields: ' . implode(', ', $unknown) . '.']);
+        }
+        $before = FieldAccess::forRole($role->id)[$data['module']] ?? [];
+        FieldAccess::saveForRole($role->id, (int) ($ctx->companyId ?? $role->created_by), $data['module'], $data['fields']);
+        $after = FieldAccess::forRole($role->id)[$data['module']] ?? [];
+        $changes = [];
+        foreach (array_unique(array_merge(array_keys($before), array_keys($after))) as $field) {
+            if (($before[$field] ?? 'edit') !== ($after[$field] ?? 'edit')) {
+                $changes[$field] = [$before[$field] ?? 'edit', $after[$field] ?? 'edit'];
+            }
+        }
+        if ($changes) {
+            AuditLog::record('field_access', 'roles', $role->id, "Changed field access of role {$role->label} on {$catalog['title']}", $changes);
+        }
+
+        return response()->json(['access' => (object) FieldAccess::forRole($role->id)]);
     }
 
     // ------------------------------------------------------------------ profile
@@ -225,6 +316,7 @@ class AccountController extends Controller
 
     public function updateProfile(Request $request): JsonResponse
     {
+        \App\Api\SupportAccess::deny(new ApiContext($request->user()), 'change the account profile');
         $u = $request->user();
         $data = $request->validate([
             'name' => 'required|string|max:255',
@@ -244,6 +336,7 @@ class AccountController extends Controller
 
     public function avatar(Request $request): JsonResponse
     {
+        \App\Api\SupportAccess::deny(new ApiContext($request->user()), 'change the account profile');
         $request->validate(['avatar' => 'required|image|mimes:jpg,jpeg,png,webp,gif|max:2048']);
         $u = $request->user();
         if ($u->avatar && ! str_starts_with($u->avatar, 'http') && Storage::disk('public')->exists($u->avatar)) {
@@ -260,6 +353,7 @@ class AccountController extends Controller
     /** DELETE /profile — closes the caller's own account (password confirmation required). */
     public function deleteProfile(Request $request): JsonResponse
     {
+        \App\Api\SupportAccess::deny(new ApiContext($request->user()), 'change the account profile');
         $data = $request->validate(['password' => 'required|string']);
         $user = $request->user();
         if (! \Illuminate\Support\Facades\Hash::check($data['password'], $user->password)) {
@@ -346,9 +440,13 @@ class AccountController extends Controller
     {
         $ctx = $this->ctx($request);
         $q = Payslip::query()->where('id', $id);
+        if ($ctx->isSuperAdmin()) {
+            throw new HttpException(403, 'Payslips belong to the client. The platform cannot open them.');
+        }
+        \App\Api\SupportAccess::deny($ctx, 'download payslips');
         if ($ctx->isEmployee()) {
             $q->where('employee_id', $ctx->user->id);
-        } elseif (! $ctx->isSuperAdmin()) {
+        } else {
             $q->whereIn('created_by', $ctx->companyUserIds);
         }
         $payslip = $q->firstOrFail();

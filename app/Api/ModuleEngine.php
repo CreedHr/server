@@ -71,7 +71,9 @@ class ModuleEngine
         }
 
         if ($ctx->isSuperAdmin()) {
-            return $action === 'read';
+            // client confidentiality: the platform sees platform modules only, never a client's
+            // employee data (support works through a consented support session instead)
+            return false;
         }
         if ($ctx->isStaff()) {
             // HR / Manager / custom roles: the role's real permissions decide
@@ -186,6 +188,14 @@ class ModuleEngine
             });
         }
 
+        // branch / department / own-records scope of HR, managers and custom roles
+        if (($allowed = AccessScope::allowedUserIds($this->ctx)) !== null) {
+            $self = $this->table() === 'users' ? 'id' : $this->selfColumn();
+            if ($self) {
+                $q->whereIn("t.{$self}", $allowed ?: [0]);
+            }
+        }
+
         // soft-deleted rows must disappear from lists, finds, updates and deletes
         if (SchemaCache::hasColumn($this->table(), 'deleted_at')) {
             $q->whereNull('t.deleted_at');
@@ -230,6 +240,9 @@ class ModuleEngine
         if ($sql = $this->statusSql()) {
             $selects[] = DB::raw("{$sql} as \"__status\"");
         }
+        if (! empty($this->def['sensitive']) && ($self = $this->selfColumn())) {
+            $selects[] = DB::raw("t.{$self} as \"__owner\"");
+        }
 
         return $q->select($selects);
     }
@@ -241,7 +254,11 @@ class ModuleEngine
         $search = trim((string) ($params['search'] ?? ''));
         if ($search !== '') {
             $exprs = ['t.id::text'];
-            foreach ($this->def['fields'] as $spec) {
+            $restricted = $this->sensitiveRestrictions();
+            foreach ($this->def['fields'] as $fieldKey => $spec) {
+                if (! empty($spec['encrypted']) || isset($restricted[$fieldKey])) {
+                    continue; // never search inside encrypted or masked values
+                }
                 if ($sql = $this->fieldSql($spec)) {
                     $exprs[] = "({$sql})::text";
                 }
@@ -257,6 +274,15 @@ class ModuleEngine
                 // allow searching "in progress" for raw "in_progress"
                 $w->orWhereRaw("replace(({$exprs[count($exprs) - 1]}), '_', ' ') ilike ?", ['%' . $search . '%']);
             });
+        }
+
+        // child rows of one parent record (e.g. the tasks of one onboarding): ?parentId=<id>
+        if (! empty($this->def['parent']) && ctype_digit((string) ($params['parentId'] ?? ''))) {
+            $q->where("t.{$this->def['parent']}", (int) $params['parentId']);
+        }
+        // rows of one employee (profile sections): ?employeeUserId=<users.id>
+        if (ctype_digit((string) ($params['employeeUserId'] ?? '')) && ($self = $this->selfColumn())) {
+            $q->where("t.{$self}", (int) $params['employeeUserId']);
         }
 
         $status = trim((string) ($params['status'] ?? ''));
@@ -297,6 +323,7 @@ class ModuleEngine
         $pageSize = max(1, min(self::MAX_PAGE_SIZE, (int) ($params['pageSize'] ?? 10)));
         $page = max(1, (int) ($params['page'] ?? 1));
         $rows = $q->forPage($page, $pageSize)->get();
+        $this->loadCustomValues($rows->pluck('id')->map(fn ($id) => (int) $id)->all());
 
         return [
             'items' => $rows->map(fn ($r) => $this->format($r))->values()->all(),
@@ -312,6 +339,7 @@ class ModuleEngine
         if (! $row) {
             throw new HttpException(404, "{$this->def['title']} record #{$id} not found.");
         }
+        $this->loadCustomValues([$id]);
 
         return $this->format($row);
     }
@@ -338,7 +366,7 @@ class ModuleEngine
         if (! empty($this->def['rowActions'])) {
             $keys = [];
             foreach ($this->def['rowActions'] as $key => $action) {
-                if ($this->actionAllowed($action)
+                if ($this->actionAllowed($action, $key)
                     && (! isset($action['visible']) || ($action['visible'])($out, $this))) {
                     $keys[] = $key;
                 }
@@ -346,7 +374,124 @@ class ModuleEngine
             $out['_actions'] = implode(',', $keys);
         }
 
+        if (FormConfig::enabled($this->def)) {
+            foreach (FormConfig::customFields($this->ctx->companyId, $this->key) as $field) {
+                $out[$field['key']] = $this->customValues[(int) $row->id][$field['key']] ?? null;
+            }
+        }
+        // sensitive data: the person's own row is never masked; others need the permission
+        $own = isset($row->__owner) && (int) $row->__owner === (int) $this->ctx->user->id;
+        if (! $own) {
+            foreach ($this->sensitiveRestrictions() as $key => $mode) {
+                if ($mode === 'mask' && isset($out[$key]) && $out[$key] !== '') {
+                    $out[$key] = self::mask((string) $out[$key]);
+                } elseif ($mode === 'hidden') {
+                    unset($out[$key]);
+                }
+            }
+        }
+        foreach ($own ? FieldAccess::forContext($this->ctx, $this->key) : $this->fieldAccess() as $key => $access) {
+            if ($access === 'hidden' && $key !== 'id') {
+                unset($out[$key]);
+            }
+        }
+
         return $out;
+    }
+
+    // ------------------------------------------------------------------ configuration
+
+    /** @var array<int, array<string, string>> custom field values of the rows being formatted */
+    private array $customValues = [];
+
+    private function loadCustomValues(array $ids): void
+    {
+        $this->customValues = FormConfig::enabled($this->def)
+            ? FormConfig::loadValues($this->ctx->companyId, $this->key, $ids)
+            : [];
+    }
+
+    /** field => read|hidden for the caller (field-level security). */
+    public function fieldAccess(): array
+    {
+        $access = FieldAccess::forContext($this->ctx, $this->key);
+        // employees only ever write their own rows (self service), where nothing is masked
+        $ownWritesOnly = $this->ctx->isEmployee() && $this->selfColumn();
+        foreach ($ownWritesOnly ? [] : $this->sensitiveRestrictions() as $key => $mode) {
+            // masked = read-only for this caller; restricted groups disappear entirely
+            if (($access[$key] ?? null) !== 'hidden') {
+                $access[$key] = $mode === 'hidden' ? 'hidden' : 'read';
+            }
+        }
+
+        return $access;
+    }
+
+    /**
+     * `sensitive` => [field => ['mask'|'hidden', permission]]: what this caller may not see in
+     * clear. Company owners and the super admin see everything; HR / custom roles need the
+     * permission; employees only see their own values (see format()).
+     *
+     * @return array<string, string> field => mask|hidden
+     */
+    public function sensitiveRestrictions(): array
+    {
+        if (empty($this->def['sensitive']) || $this->ctx->isSuperAdmin() || ($this->ctx->tier === 'company' && ! $this->ctx->support)) {
+            return [];
+        }
+        $out = [];
+        foreach ($this->def['sensitive'] as $key => [$mode, $permission]) {
+            // platform support sessions never see sensitive values, whatever the account may see
+            if ($this->ctx->support || ! $this->ctx->isStaff() || ! $this->ctx->can($permission)) {
+                $out[$key] = $mode;
+            }
+        }
+
+        return $out;
+    }
+
+    /** "123456789012" → "XXXXXXXX9012" */
+    public static function mask(string $value): string
+    {
+        $len = mb_strlen($value);
+
+        return $len <= 4 ? str_repeat('X', $len) : str_repeat('X', $len - 4) . mb_substr($value, -4);
+    }
+
+    /**
+     * Company configuration + field security on a write payload. Returns the payload for the
+     * built-in fields and the custom field values to store after the write.
+     *
+     * @return array{0: array, 1: array<string, ?string>}
+     */
+    private function prepareInput(array $input, bool $creating): array
+    {
+        $locked = [];
+        foreach ($this->fieldAccess() as $key => $access) {
+            unset($input[$key]); // read-only and hidden fields are never written by this role
+            $locked[] = $key;
+        }
+        if (! FormConfig::enabled($this->def) || ! $this->ctx->companyId) {
+            return [$input, []];
+        }
+
+        return FormConfig::apply($this->ctx->companyId, $this->key, $this->def, $input, $creating, $locked);
+    }
+
+    private function saveCustomValues(int $id, array $values): void
+    {
+        if ($values && $this->ctx->companyId) {
+            FormConfig::saveValues($this->ctx->companyId, $this->key, $id, $values);
+        }
+    }
+
+    /** Short human reference of a row for the audit trail ("Users #12 Priya Patel"). */
+    private function auditLabel(array $row): string
+    {
+        $first = array_key_first($this->def['fields']);
+        $name = $first !== null && isset($row[$first]) && is_scalar($row[$first]) ? ' ' . $row[$first] : '';
+
+        return "{$this->def['title']} #{$row['id']}{$name}";
     }
 
     /** Read a boolean spec's stored value (real bool, 1/0, 't', or custom raw like 'on'/'off'). */
@@ -370,6 +515,13 @@ class ModuleEngine
 
     private function formatValue(array $spec, mixed $value): string|int|float|null
     {
+        if (! empty($spec['encrypted']) && $value !== null && $value !== '') {
+            try {
+                return \Illuminate\Support\Facades\Crypt::decryptString((string) $value);
+            } catch (\Throwable) {
+                return null; // unreadable (other app key): never leak the cipher text
+            }
+        }
         if ($spec['kind'] === 'bool') {
             return $this->boolRead($spec, $value) ? $spec['labels'][0] : $spec['labels'][1];
         }
@@ -431,33 +583,43 @@ class ModuleEngine
     public function create(array $input): array
     {
         $this->authorize('create');
+        [$input, $custom] = $this->prepareInput($input, true);
         $this->assertUnique($input, null);
 
-        $id = $this->guarded(function () use ($input) {
+        $id = $this->guarded(function () use ($input, $custom) {
             if (isset($this->def['create'])) {
-                return ($this->def['create'])($input, $this);
+                $id = (int) ($this->def['create'])($input, $this);
+            } else {
+                $row = $this->toDbRow($input, true);
+                $row = $this->autofill($this->table(), $row);
+                $id = DB::table($this->table())->insertGetId($row);
+                if (isset($this->def['afterSave'])) {
+                    ($this->def['afterSave'])($id, $input, true, $this);
+                }
             }
-            $row = $this->toDbRow($input, true);
-            $row = $this->autofill($this->table(), $row);
-            $id = DB::table($this->table())->insertGetId($row);
-            if (isset($this->def['afterSave'])) {
-                ($this->def['afterSave'])($id, $input, true, $this);
-            }
+            $this->saveCustomValues((int) $id, $custom);
 
             return $id;
         });
 
-        return $this->find((int) $id);
+        AccessScope::flush();
+        $created = $this->find((int) $id);
+        AuditLog::record('created', $this->key, $id, 'Created ' . $this->auditLabel($created),
+            array_map(fn ($v) => [null, $v], array_filter($created, fn ($v, $k) => $v !== null && $v !== '' && ! str_starts_with($k, '_'), ARRAY_FILTER_USE_BOTH)), $this->ctx->user, $this->ctx->companyId);
+
+        return $created;
     }
 
     public function update(int $id, array $input): array
     {
         $this->authorize('update');
-        $this->find($id); // scope + existence check
+        $before = $this->find($id); // scope + existence check
         $this->assertStillPending($id, 'changed');
+        [$input, $custom] = $this->prepareInput($input, false);
         $this->assertUnique($input, $id);
 
-        $this->guarded(function () use ($id, $input) {
+        $this->guarded(function () use ($id, $input, $custom) {
+            $this->saveCustomValues($id, $custom);
             if (isset($this->def['update'])) {
                 ($this->def['update'])($id, $input, $this);
 
@@ -478,13 +640,20 @@ class ModuleEngine
             }
         });
 
-        return $this->find($id);
+        AccessScope::flush();
+        $after = $this->find($id);
+        $changes = AuditLog::diff($before, $after);
+        if ($changes) {
+            AuditLog::record('updated', $this->key, $id, 'Updated ' . $this->auditLabel($after), $changes, $this->ctx->user, $this->ctx->companyId);
+        }
+
+        return $after;
     }
 
     public function delete(int $id): void
     {
         $this->authorize('delete');
-        $this->find($id);
+        $before = $this->find($id);
         $this->assertStillPending($id, 'cancelled');
         $this->assertNoDependents($id);
 
@@ -500,6 +669,11 @@ class ModuleEngine
                 DB::table($this->table())->where('id', $id)->delete();
             }
         });
+        if (FormConfig::enabled($this->def) && ! SchemaCache::hasColumn($this->table(), 'deleted_at')) {
+            FormConfig::deleteValues($this->key, $id);
+        }
+        AuditLog::record('deleted', $this->key, $id, 'Deleted ' . $this->auditLabel($before),
+            array_map(fn ($v) => [$v, null], array_filter($before, fn ($v, $k) => $v !== null && $v !== '' && ! str_starts_with($k, '_'), ARRAY_FILTER_USE_BOTH)), $this->ctx->user, $this->ctx->companyId);
     }
 
     /**
@@ -531,6 +705,10 @@ class ModuleEngine
                     if (str_contains($spec['col'], '.')) {
                         break; // joined column: handled by a custom hook
                     }
+                    if (! empty($spec['encrypted'])) {
+                        $row[$spec['col']] = $this->blank($value) ? null : \Illuminate\Support\Facades\Crypt::encryptString(trim((string) $value));
+                        break;
+                    }
                     $row[$spec['col']] = $this->convert($this->table(), $spec['col'], $value, $key, $spec);
                     break;
                 case 'bool':
@@ -543,6 +721,9 @@ class ModuleEngine
                     break;
                 case 'user':
                     $row[$spec['fk']] = $this->blank($value) ? null : $this->resolveUser((string) $value, $key);
+                    if ($row[$spec['fk']] !== null && ! AccessScope::covers($this->ctx, $row[$spec['fk']])) {
+                        throw ValidationException::withMessages([$key => 'That person is outside your access scope.']);
+                    }
                     break;
             }
         }
@@ -672,6 +853,9 @@ class ModuleEngine
                 return is_string($value) ? $value : json_encode($value);
             default:
                 $text = is_scalar($value) ? trim((string) $value) : json_encode($value);
+                if (! empty($spec['upper'])) {
+                    $text = strtoupper($text);
+                }
                 if ((isset($spec['min']) || isset($spec['max'])) && is_numeric($text)) {
                     if (isset($spec['min']) && (float) $text < (float) $spec['min']) {
                         throw ValidationException::withMessages([$key => "Must be at least {$spec['min']}."]);
@@ -763,6 +947,10 @@ class ModuleEngine
             foreach ($columns as $column) {
                 $key = $this->fieldKeyFor($column);
                 $value = $input[$key] ?? null;
+                // employees always write their own rows: the owner column is theirs even when not sent
+                if ($this->ctx->isEmployee() && $column === $this->selfColumn()) {
+                    $value = (string) $this->ctx->user->id;
+                }
                 if ($this->blank($value)) {
                     continue 2; // nothing supplied: nothing to clash with
                 }
@@ -1018,10 +1206,15 @@ class ModuleEngine
                 if (! $this->ctx->isSuperAdmin()) {
                     $q->whereIn('id', $this->ctx->companyUserIds);
                 }
+                if (($allowed = AccessScope::allowedUserIds($this->ctx)) !== null) {
+                    $q->whereIn('id', $allowed ?: [0]);
+                }
 
                 return $q->orderBy('name')->limit(500)->pluck('name')->values()->all();
             case 'bool':
                 return $spec['labels'];
+            case 'expr':
+                return isset($spec['options']) && $spec['options'] instanceof \Closure ? array_values(($spec['options'])($this)) : [];
             case 'col':
                 $values = $this->allowedValues($spec);
 
@@ -1064,6 +1257,9 @@ class ModuleEngine
                     if (! $this->ctx->isSuperAdmin()) {
                         $q->whereIn('id', $this->ctx->companyUserIds);
                     }
+                    if (($allowed = AccessScope::allowedUserIds($this->ctx)) !== null) {
+                        $q->whereIn('id', $allowed ?: [0]);
+                    }
                     $options[$key] = $q->orderBy('name')->limit(500)->pluck('name')->values()->all();
                     break;
                 case 'bool':
@@ -1072,11 +1268,15 @@ class ModuleEngine
                 case 'col':
                     if (($values = $this->allowedValues($spec)) !== null) {
                         $options[$key] = array_map([F::class, 'humanize'], $values);
+                    } elseif (isset($spec['options'])) {
+                        $options[$key] = array_values($spec['options'] instanceof \Closure ? ($spec['options'])($this) : $spec['options']);
                     }
                     break;
                 case 'expr':
                     if (empty($spec['writable'])) {
                         $readonly[] = $key;
+                    } elseif (isset($spec['options']) && $spec['options'] instanceof \Closure) {
+                        $options[$key] = array_values(($spec['options'])($this));
                     }
                     break;
                 case 'none':
@@ -1095,7 +1295,7 @@ class ModuleEngine
 
         $actions = [];
         foreach ($this->def['rowActions'] ?? [] as $key => $action) {
-            if (! $this->actionAllowed($action)) {
+            if (! $this->actionAllowed($action, $key)) {
                 continue;
             }
             $actions[] = [
@@ -1108,8 +1308,26 @@ class ModuleEngine
             ];
         }
 
+        // field-level security: read-only fields leave the form, hidden ones disappear entirely
+        $access = $this->fieldAccess();
+        $hidden = array_keys(array_filter($access, fn ($a) => $a === 'hidden'));
+        $readonly = array_values(array_unique(array_merge($readonly, array_keys(array_filter($access, fn ($a) => $a === 'read')))));
+        foreach ($hidden as $key) {
+            unset($options[$key]);
+        }
+        $configurable = FormConfig::enabled($this->def) && $this->ctx->companyId;
+        $customFields = $configurable
+            ? array_values(array_filter(FormConfig::customFields($this->ctx->companyId, $this->key), fn ($f) => ! in_array($f['key'], $hidden, true)))
+            : [];
+
         return [
             'key' => $this->key,
+            'hidden' => $hidden,
+            // fields this caller may see but never write (field security, masked sensitive data)
+            'locked' => array_keys($access),
+            'customFields' => $customFields,
+            'fieldSettings' => $configurable ? (object) FormConfig::overrides($this->ctx->companyId, $this->key, $this->def) : (object) [],
+            'configurable' => (bool) $configurable,
             'statuses' => array_values($statuses),
             'statusEditable' => in_array($s['kind'], ['col', 'bool'], true) && empty($this->def['statusLocked']),
             'options' => $options,
@@ -1176,8 +1394,11 @@ class ModuleEngine
     // ------------------------------------------------------------------ row actions
 
     /** CRUD ability for the action, plus `admin` actions (approvals) only for company owners / HR. */
-    public function actionAllowed(array $action): bool
+    public function actionAllowed(array $action, ?string $key = null): bool
     {
+        if ($key !== null && $this->ctx->support && in_array($key, SupportAccess::BLOCKED_ACTIONS, true)) {
+            return false; // files, letters, passwords and sign-ins stay out of support sessions
+        }
         if (! empty($action['admin']) && ! $this->ctx->isTenantAdmin()) {
             return false;
         }
@@ -1199,7 +1420,7 @@ class ModuleEngine
         if (! $spec) {
             throw new HttpException(404, "Unknown action '{$action}'.");
         }
-        if (! $this->actionAllowed($spec)) {
+        if (! $this->actionAllowed($spec, $action)) {
             throw new HttpException(403, "You are not allowed to {$spec['label']}.");
         }
         $row = $this->find($id);
@@ -1219,6 +1440,7 @@ class ModuleEngine
 
         $result = $this->guarded(fn () => ($spec['handle'])($id, $input, $this));
         $result = is_array($result) ? $result : ['message' => (string) $result];
+        AuditLog::record('action', $this->key, $id, "{$spec['label']}: " . $this->auditLabel($row) . (isset($result['message']) ? " — {$result['message']}" : ''), [], $this->ctx->user, $this->ctx->companyId);
 
         try {
             $result['row'] = $this->find($id);

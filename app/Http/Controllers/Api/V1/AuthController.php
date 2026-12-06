@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Api\ActiveRole;
 use App\Api\ApiContext;
+use App\Api\AuditLog;
+use App\Api\PasswordPolicy;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use Illuminate\Auth\Events\Verified;
@@ -30,15 +32,24 @@ class AuthController extends Controller
         ]);
 
         $throttle = 'login:' . strtolower($data['email']) . '|' . $request->ip();
-        if (RateLimiter::tooManyAttempts($throttle, 5)) {
+        $user = User::whereRaw('lower(email) = lower(?)', [$data['email']])->first();
+        // failed-attempt limit comes from the account's company (Security settings, default 5)
+        $companyId = $user ? ActiveRole::companyId($user) : null;
+        $maxAttempts = PasswordPolicy::get($companyId)['loginMaxAttempts'];
+        if (RateLimiter::tooManyAttempts($throttle, $maxAttempts)) {
+            if ($user) {
+                AuditLog::record('login_locked', 'auth', $user->id, "Sign-in blocked after {$maxAttempts} failed attempts", [], $user, $companyId);
+            }
             throw ValidationException::withMessages([
                 'email' => 'Too many login attempts. Try again in ' . RateLimiter::availableIn($throttle) . ' seconds.',
             ]);
         }
 
-        $user = User::whereRaw('lower(email) = lower(?)', [$data['email']])->first();
         if (! $user || ! $user->password || ! Hash::check($data['password'], $user->password)) {
             RateLimiter::hit($throttle, 60);
+            if ($user) {
+                AuditLog::record('login_failed', 'auth', $user->id, 'Failed sign-in (wrong password)', [], $user, $companyId);
+            }
             throw ValidationException::withMessages(['email' => 'These credentials do not match our records.']);
         }
         RateLimiter::clear($throttle);
@@ -46,9 +57,11 @@ class AuthController extends Controller
         // Employment status (on_leave, probation) is not an account status: only a blocked
         // account is refused here.
         if (in_array(strtolower((string) ($user->status ?? 'active')), ['inactive', 'suspended', 'disabled'], true)) {
+            AuditLog::record('login_failed', 'auth', $user->id, 'Sign-in refused: account not active', [], $user, $companyId);
             throw ValidationException::withMessages(['email' => 'This account is not active. Contact your administrator.']);
         }
         if ($user->type !== 'superadmin' && $user->type !== 'company' && (int) ($user->is_enable_login ?? 1) === 0) {
+            AuditLog::record('login_failed', 'auth', $user->id, 'Sign-in refused: login disabled', [], $user, $companyId);
             throw ValidationException::withMessages(['email' => 'Login is disabled for this account.']);
         }
 
@@ -60,6 +73,7 @@ class AuthController extends Controller
         if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'last_login_at')) {
             $user->forceFill(['last_login_at' => now()])->saveQuietly();
         }
+        AuditLog::record('login', 'auth', $user->id, 'Signed in' . (! empty($data['device']) ? " ({$data['device']})" : ''), [], $user, $companyId);
 
         return response()->json(['token' => $token] + self::payloadFor($user));
     }
@@ -164,8 +178,10 @@ class AuthController extends Controller
     {
         $data = $request->validate(['role' => 'required|string|max:100']);
         $user = $request->user();
+        $from = ActiveRole::effective($user);
 
         ActiveRole::apply($user, (string) $data['role']);
+        AuditLog::record('role_switch', 'auth', $user->id, "Switched role from {$from} to " . ActiveRole::effective($user), ['activeRole' => [$from, ActiveRole::effective($user)]], $user);
 
         return response()->json(self::payloadFor($user));
     }
@@ -173,6 +189,7 @@ class AuthController extends Controller
     /** POST /api/v1/auth/logout */
     public function logout(Request $request): JsonResponse
     {
+        AuditLog::record('logout', 'auth', $request->user()->id, 'Signed out', [], $request->user());
         $request->user()->currentAccessToken()?->delete();
 
         return response()->json(['ok' => true]);
@@ -181,16 +198,32 @@ class AuthController extends Controller
     /** PATCH /api/v1/auth/password { current_password, password, password_confirmation } */
     public function password(Request $request): JsonResponse
     {
+        \App\Api\SupportAccess::deny(new \App\Api\ApiContext($request->user()), 'change passwords');
         $data = $request->validate([
             'current_password' => 'required|string',
             'password' => 'required|string|min:8|confirmed',
         ]);
         $user = $request->user();
         if (! Hash::check($data['current_password'], $user->password)) {
+            AuditLog::record('password_change_failed', 'auth', $user->id, 'Password change refused: wrong current password', [], $user);
             throw ValidationException::withMessages(['current_password' => 'Current password is incorrect.']);
         }
+        if (Hash::check($data['password'], $user->password)) {
+            throw ValidationException::withMessages(['password' => 'The new password must be different from the current one.']);
+        }
+        $companyId = ActiveRole::companyId($user);
+        PasswordPolicy::assert($data['password'], $companyId);
         $user->password = Hash::make($data['password']);
+        if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'password_changed_at')) {
+            $user->password_changed_at = now();
+        }
         $user->save();
+        // other devices must sign in again with the new password (company setting, default on)
+        if (PasswordPolicy::get($companyId)['logoutOnPasswordChange']) {
+            $current = $user->currentAccessToken();
+            $user->tokens()->when($current && method_exists($current, 'getKey'), fn ($q) => $q->where('id', '!=', $current->getKey()))->delete();
+        }
+        AuditLog::record('password_changed', 'auth', $user->id, 'Changed own password', [], $user, $companyId);
 
         return response()->json(['ok' => true]);
     }
@@ -237,9 +270,15 @@ class AuthController extends Controller
             'password' => 'required|string|min:8|confirmed',
         ]);
 
+        $target = User::whereRaw('lower(email) = lower(?)', [$data['email']])->first();
+        if ($target) {
+            PasswordPolicy::assert($data['password'], ActiveRole::companyId($target));
+        }
         $status = Password::reset($data, function (User $user, string $password) {
-            $user->forceFill(['password' => Hash::make($password)])->save();
+            $user->forceFill(['password' => Hash::make($password)]
+                + (\Illuminate\Support\Facades\Schema::hasColumn('users', 'password_changed_at') ? ['password_changed_at' => now()] : []))->save();
             $user->tokens()->delete();
+            AuditLog::record('password_reset', 'auth', $user->id, 'Password reset with an emailed link', [], $user);
         });
 
         if ($status !== Password::PASSWORD_RESET) {
@@ -310,21 +349,19 @@ class AuthController extends Controller
     /** POST /api/v1/auth/impersonate/{user} — super admin "Login as" (replaces the web route). */
     public function impersonate(Request $request, int $user): JsonResponse
     {
+        // client confidentiality: only a support session the company granted, only as its owner account
         $ctx = new ApiContext($request->user());
-        if (! $ctx->isSuperAdmin()) {
-            throw new HttpException(403, 'Super admin only.');
-        }
         $target = User::find($user);
         if (! $target) {
             throw new HttpException(404, 'User not found.');
         }
-        if ($target->type === 'superadmin') {
-            throw ValidationException::withMessages(['user' => 'You cannot impersonate another super admin.']);
+        if ($target->type !== 'company') {
+            throw new HttpException(403, 'Support sessions open the company owner account only, after the client grants support access.');
         }
+        $session = \App\Api\SupportAccess::openSession($ctx, (int) $target->id);
 
-        $token = $target->createToken('impersonated-by:' . $request->user()->id, ['*'], now()->addHours(4))->plainTextToken;
-
-        return response()->json(['token' => $token, 'impersonated' => true] + self::payloadFor($target));
+        return response()->json(['token' => $session['token'], 'impersonated' => true, 'support' => true,
+            'supportUntil' => $session['expiresAt']] + self::payloadFor($target));
     }
 
     /** True when the company's paid plan — or its trial — has run out (QA M1-B2 banner). */

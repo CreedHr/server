@@ -433,7 +433,7 @@ class PlatformController extends Controller
     public function stopImpersonating(Request $request): JsonResponse
     {
         $token = $request->user()->currentAccessToken();
-        if (! $token || ! str_starts_with((string) $token->name, 'impersonated-by:')) {
+        if (! $token || (! str_starts_with((string) $token->name, 'impersonated-by:') && ! str_starts_with((string) $token->name, 'support:'))) {
             throw ValidationException::withMessages(['_' => 'This session is not an impersonation.']);
         }
         $token->delete();

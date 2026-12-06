@@ -40,6 +40,8 @@ class AppServiceProvider extends ServiceProvider
         // so a small limit on one form would also throttle every other endpoint for that IP.
         RateLimiter::for('public', fn (Request $r) => Limit::perMinute(120)->by($r->ip()));
         RateLimiter::for('public-form', fn (Request $r) => Limit::perMinute(10)->by($r->ip()));
+        // candidate pre-boarding portal: a joiner uploads several documents in a row; still capped per link + IP
+        RateLimiter::for('onboarding-portal', fn (Request $r) => Limit::perMinute(40)->by(hash('sha256', (string) $r->route('token')) . '|' . $r->ip()));
         RateLimiter::for('auth-login', fn (Request $r) => Limit::perMinute(20)->by(strtolower((string) $r->input('email')) . '|' . $r->ip()));
         RateLimiter::for('auth-register', fn (Request $r) => Limit::perMinute(10)->by($r->ip()));
         RateLimiter::for('auth-password', fn (Request $r) => Limit::perMinute(6)->by(strtolower((string) $r->input('email')) . '|' . $r->ip()));

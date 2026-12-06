@@ -8,6 +8,7 @@ use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\StreamedResponse;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
  * Exports that used to be web routes: holiday iCal and the asset depreciation CSV.
@@ -24,9 +25,11 @@ class ExportController extends Controller
         $q = DB::table('holidays as h')
             ->where(fn ($w) => $w->whereYear('h.start_date', $year)->orWhereYear('h.end_date', $year))
             ->orderBy('h.start_date');
-        if (! $ctx->isSuperAdmin()) {
-            $q->whereIn('h.created_by', $ctx->companyUserIds);
+        if ($ctx->isSuperAdmin()) {
+            throw new HttpException(403, 'Exports contain client data. The platform cannot run them.');
         }
+        \App\Api\SupportAccess::deny($ctx, 'export data');
+        $q->whereIn('h.created_by', $ctx->companyUserIds);
         if ($category = $request->query('category')) {
             $q->where('h.category', $category);
         }
@@ -72,9 +75,11 @@ class ExportController extends Controller
             ->join('asset_depreciations as d', 'd.asset_id', '=', 'a.id')
             ->leftJoin('asset_types as t', 't.id', '=', 'a.asset_type_id')
             ->orderByDesc('a.purchase_date');
-        if (! $ctx->isSuperAdmin()) {
-            $q->whereIn('a.created_by', $ctx->companyUserIds);
+        if ($ctx->isSuperAdmin()) {
+            throw new HttpException(403, 'Exports contain client data. The platform cannot run them.');
         }
+        \App\Api\SupportAccess::deny($ctx, 'export data');
+        $q->whereIn('a.created_by', $ctx->companyUserIds);
         if ($request->query('asset_type_id')) {
             $q->where('a.asset_type_id', (int) $request->query('asset_type_id'));
         }

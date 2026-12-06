@@ -54,10 +54,16 @@ class CompanyFeatures
         $q = Role::query()->whereNotIn('name', ['superadmin', 'company']);
         if (! $e->ctx->isSuperAdmin()) {
             $own = (clone $q)->whereIn('created_by', $e->ctx->companyUserIds)->get();
-            if ($own->isNotEmpty()) {
+            if ($own->isNotEmpty() || ! $e->ctx->companyId) {
                 return $own;
             }
-            $q->whereIn('name', ['employee', 'hr', 'manager']);
+            // A company without roles used to get the *demo company's* hr/manager/employee rows
+            // (and their permissions). It now gets its own copies of the defaults.
+            foreach (array_keys(TenantRoles::DEFAULTS) as $name) {
+                TenantRoles::ensureDefault($e->ctx->companyId, $name);
+            }
+
+            return (clone $q)->whereIn('created_by', $e->ctx->companyUserIds)->orderBy('label')->get();
         }
 
         return $q->orderBy('label')->get();
@@ -191,12 +197,7 @@ class CompanyFeatures
             }
             self::assertPlanLimit($e, 'employees');
             if (empty($row['employee_id'])) {
-                $next = (int) DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)->count() + 1;
-                $prefix = 'EMP' . ($e->ctx->companyId ?? 0) . '-';
-                do {
-                    $code = $prefix . str_pad((string) $next++, 4, '0', STR_PAD_LEFT);
-                } while (DB::table('employees')->where('employee_id', $code)->exists());
-                $row['employee_id'] = $code;
+                $row['employee_id'] = EmployeeCode::next($e->ctx, $row['branch_id'] ?? null, $row['department_id'] ?? null);
             }
             $row['employment_type'] = 'Full time';
             DB::table('employees')->insert($e->autofill('employees', $row + ['user_id' => $user->id]));
@@ -206,7 +207,7 @@ class CompanyFeatures
 
         // Employee is the lowest-privilege role and is only added, never swapped for the home role.
         // Granting it is therefore not an escalation (and HR needs to be able to link itself).
-        $employeeRole = self::companyRoles($e)->first(fn ($r) => $r->name === 'employee');
+        $employeeRole = TenantRoles::find($e->ctx, 'employee');
         if ($employeeRole && ! $user->hasRole('employee')) {
             $user->assignRole($employeeRole);
         }
@@ -238,6 +239,59 @@ class CompanyFeatures
 
             return $q->orderBy('name')->limit(500)->pluck('name')->all();
         };
+    }
+
+    /** Only the super admin may change, deactivate or delete a company owner account. */
+    private static function guardAccount(ModuleEngine $e, int $userId): void
+    {
+        $type = DB::table('users')->where('id', $userId)->value('type');
+        if (in_array($type, ['company', 'superadmin'], true) && ! $e->ctx->isSuperAdmin() && $userId !== $e->ctx->user->id) {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(403, 'The company owner account can only be changed by its owner.');
+        }
+    }
+
+    /**
+     * users.access_scope / access_branch_ids / access_department_ids from the SPA labels
+     * ("Branch" + "Mumbai, Pune"). Unknown branch/department names are rejected.
+     */
+    private static function scopeColumns(ModuleEngine $e, array $input): array
+    {
+        if (! AccessScope::ready()) {
+            return [];
+        }
+        $row = [];
+        if (array_key_exists('accessScope', $input)) {
+            $value = F::normalize((string) ($input['accessScope'] ?? ''));
+            $level = $value === '' ? 'company' : null;
+            foreach (AccessScope::LEVELS as $key => $label) {
+                if ($value === $key || $value === F::normalize($label)) {
+                    $level = $key;
+                }
+            }
+            if ($level === null) {
+                throw ValidationException::withMessages(['accessScope' => 'Access scope must be one of: ' . implode(', ', AccessScope::LEVELS) . '.']);
+            }
+            $row['access_scope'] = $level === 'company' ? null : $level;
+        }
+        foreach (['accessBranches' => ['branches', 'access_branch_ids'], 'accessDepartments' => ['departments', 'access_department_ids']] as $key => [$table, $column]) {
+            if (! array_key_exists($key, $input)) {
+                continue;
+            }
+            $ids = [];
+            foreach (array_filter(array_map('trim', explode(',', (string) $input[$key])), 'strlen') as $name) {
+                $ids[] = $e->resolveRef(F::ref($table, 'id', 'r.name', false), $name, $key);
+            }
+            $row[$column] = $ids ? json_encode(array_values(array_unique($ids))) : null;
+        }
+        $level = $row['access_scope'] ?? null;
+        if ($level === 'branch' && empty($row['access_branch_ids'])) {
+            throw ValidationException::withMessages(['accessBranches' => 'Choose at least one branch.']);
+        }
+        if ($level === 'department' && empty($row['access_department_ids'])) {
+            throw ValidationException::withMessages(['accessDepartments' => 'Choose at least one department.']);
+        }
+
+        return $row;
     }
 
     private static function revokeTokens(int $userId): void
@@ -382,9 +436,25 @@ class CompanyFeatures
         // every role the account holds besides its home role (comma list, editable multiselect)
         $extraRoles = "coalesce((select string_agg(r.name, ', ' order by r.name) from model_has_roles m join roles r on r.id = m.role_id where m.model_id = t.id and m.model_type like '%User' and r.name <> t.type), '')";
         $hasProfile = "case when exists(select 1 from employees e where e.user_id = t.id) then 'Yes' else 'No' end";
+        $scopeReady = SchemaCache::hasColumn('users', 'access_scope');
         foreach (['users', 'staff'] as $key) {
             $defs[$key]['fields']['additionalRoles'] = F::expr($extraRoles, null, true);
             $defs[$key]['fields']['alsoEmployee'] = F::expr($hasProfile, null, true);
+            if ($scopeReady) {
+                // data scope inside the company (AccessScope): who this account's HR rights cover
+                $defs[$key]['fields']['accessScope'] = F::expr("case t.access_scope when 'branch' then 'Branch' when 'department' then 'Department' when 'self' then 'Own records' else 'Company' end", null, true);
+                $defs[$key]['fields']['accessBranches'] = F::expr("(select string_agg(b.name, ', ' order by b.name) from branches b where t.access_branch_ids is not null and b.id::text in (select json_array_elements_text(t.access_branch_ids::json)))", null, true);
+                $defs[$key]['fields']['accessDepartments'] = F::expr("(select string_agg(d.name, ', ' order by d.name) from departments d where t.access_department_ids is not null and d.id::text in (select json_array_elements_text(t.access_department_ids::json)))", null, true);
+            }
+            // Form Fields page: company-specific labels / required / disabled + custom fields
+            $defs[$key]['formConfig'] = [
+                'labels' => ['name' => 'Name', 'email' => 'Email', 'role' => 'Primary role', 'additionalRoles' => 'Additional roles',
+                    'alsoEmployee' => 'Also an employee', 'accessScope' => 'Data access scope', 'accessBranches' => 'Branches in scope',
+                    'accessDepartments' => 'Departments in scope'],
+                'locked' => ['name', 'email', 'role'],
+                'required' => ['name', 'email', 'role'],
+                'extra' => ['role' => 'Primary role'],
+            ];
         }
 
         $roleChoices = fn (ModuleEngine $e) => self::companyRoles($e)
@@ -399,7 +469,7 @@ class CompanyFeatures
                 'help' => 'The account\'s home role. Extra roles are added below and do not replace it.',
             ]),
             F::field('additionalRoles', 'Additional roles', 'multiselect', [
-                'choices' => $roleChoices,
+                'options' => $roleChoices,
                 'help' => 'Roles this person may switch to without signing in again. Each keeps its own permissions while it is active.',
             ]),
             F::field('alsoEmployee', 'Also an employee', 'switch', [
@@ -412,9 +482,19 @@ class CompanyFeatures
             F::field('attendancePolicy', 'Attendance policy', 'select', ['options' => self::labels('attendance_policies'), 'showIf' => ['alsoEmployee' => 'Yes']]),
             F::field('employeeCode', 'Employee ID', 'text', ['showIf' => ['alsoEmployee' => 'Yes'], 'help' => 'Leave blank to generate one.']),
             F::field('joined', 'Date of joining', 'date', ['showIf' => ['alsoEmployee' => 'Yes']]),
-            F::field('password', 'Password', 'password', ['required' => 'create', 'mode' => 'create', 'help' => 'At least 8 characters. Use "Reset password" later to change it.']),
+            F::field('password', 'Password', 'password', ['required' => 'create', 'mode' => 'create', 'help' => 'Must follow the company password policy (Security settings). Use "Reset password" later to change it.']),
             $statusSelect(['Active', 'Inactive'], 'Active'),
         ];
+        if ($scopeReady) {
+            array_splice($userForm, count($userForm) - 2, 0, [
+                F::field('accessScope', 'Data access scope', 'select', [
+                    'options' => array_values(AccessScope::LEVELS), 'default' => 'Company',
+                    'help' => 'Which employees this account\'s HR permissions cover. Company owners always see everything.',
+                ]),
+                F::field('accessBranches', 'Branches in scope', 'multiselect', ['options' => self::labels('branches'), 'showIf' => ['accessScope' => 'Branch']]),
+                F::field('accessDepartments', 'Departments in scope', 'multiselect', ['options' => self::labels('departments'), 'showIf' => ['accessScope' => 'Department']]),
+            ]);
+        }
         $userCreate = function (array $input, ModuleEngine $e): int {
             self::assertPlanLimit($e, 'users');
             $email = trim((string) ($input['email'] ?? ''));
@@ -424,9 +504,14 @@ class CompanyFeatures
             if (DB::table('users')->whereRaw('lower(email) = lower(?)', [$email])->exists()) {
                 throw ValidationException::withMessages(['email' => "A user with email {$email} already exists."]);
             }
-            if (mb_strlen((string) ($input['password'] ?? '')) < 8) {
-                throw ValidationException::withMessages(['password' => 'Password must be at least 8 characters.']);
+            if (mb_strlen(trim((string) $input['name'])) > 255 || mb_strlen($email) > 255) {
+                throw ValidationException::withMessages(['name' => 'Name and email must be at most 255 characters.']);
             }
+            if (trim((string) ($input['password'] ?? '')) === '') {
+                throw ValidationException::withMessages(['password' => 'Password is required.']);
+            }
+            PasswordPolicy::assert((string) $input['password'], $e->ctx->companyId);
+            $scope = self::scopeColumns($e, $input);
             $role = self::resolveRole($e, (string) ($input['role'] ?? 'Employee'));
             self::assertCanGrant($e, $role);
             $user = new User();
@@ -437,6 +522,12 @@ class CompanyFeatures
             $user->lang = $e->ctx->user->lang ?? 'en';
             $user->status = F::normalize((string) ($input['status'] ?? 'active')) === 'inactive' ? 'inactive' : 'active';
             $user->created_by = $e->ctx->companyId ?? $e->ctx->user->id;
+            foreach ($scope as $column => $value) {
+                $user->{$column} = $value;
+            }
+            if (Schema::hasColumn('users', 'password_changed_at')) {
+                $user->password_changed_at = now();
+            }
             $user->save();
             // additive assignment: assignRole() never removes the role that is already there
             $user->assignRole($role);
@@ -453,7 +544,11 @@ class CompanyFeatures
             return $user->id;
         };
         $userUpdate = function (int $id, array $input, ModuleEngine $e): void {
-            $row = [];
+            self::guardAccount($e, $id);
+            $row = self::scopeColumns($e, $input);
+            if ($row && $id === $e->ctx->user->id && ! $e->ctx->isSuperAdmin() && $e->ctx->tier !== 'company') {
+                throw ValidationException::withMessages(['accessScope' => 'You cannot change your own access scope.']);
+            }
             if (! empty($input['name'])) {
                 $row['name'] = trim((string) $input['name']);
             }
@@ -462,10 +557,16 @@ class CompanyFeatures
                 if (DB::table('users')->whereRaw('lower(email) = lower(?)', [$email])->where('id', '!=', $id)->exists()) {
                     throw ValidationException::withMessages(['email' => "A user with email {$email} already exists."]);
                 }
+                if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    throw ValidationException::withMessages(['email' => 'Enter a valid email address.']);
+                }
                 $row['email'] = $email;
             }
             if (! empty($input['status'])) {
                 $row['status'] = F::normalize((string) $input['status']) === 'inactive' ? 'inactive' : 'active';
+                if ($row['status'] === 'inactive' && $id === $e->ctx->user->id) {
+                    throw ValidationException::withMessages(['status' => 'You cannot deactivate your own account.']);
+                }
             }
             $model = User::find($id);
             if (! empty($input['role']) && $model) {
@@ -478,6 +579,10 @@ class CompanyFeatures
             if ($row) {
                 DB::table('users')->where('id', $id)->update($row + ['updated_at' => now()]);
             }
+            if (($row['status'] ?? null) === 'inactive') {
+                self::revokeTokens($id); // a deactivated account is signed out everywhere
+            }
+            AccessScope::flush();
             if (isset($row['type']) && Schema::hasColumn('users', 'active_role')) {
                 // a session must never point at a role the account no longer holds
                 $active = DB::table('users')->where('id', $id)->value('active_role');
@@ -499,10 +604,13 @@ class CompanyFeatures
         $accountActions = [
             'resetPassword' => [
                 'label' => 'Reset password', 'icon' => 'key', 'admin' => true,
-                'fields' => [F::field('password', 'New password', 'password', ['required' => true, 'help' => 'At least 8 characters.'])],
+                'fields' => [F::field('password', 'New password', 'password', ['required' => true, 'help' => 'Must follow the company password policy.'])],
                 'handle' => function (int $id, array $input, ModuleEngine $e) {
                     $userId = $e->table() === 'employees' ? (int) DB::table('employees')->where('id', $id)->value('user_id') : $id;
-                    DB::table('users')->where('id', $userId)->update(['password' => Hash::make((string) $input['password']), 'updated_at' => now()]);
+                    self::guardAccount($e, $userId);
+                    PasswordPolicy::assert((string) ($input['password'] ?? ''), $e->ctx->companyId);
+                    DB::table('users')->where('id', $userId)->update(['password' => Hash::make((string) $input['password']), 'updated_at' => now()]
+                        + (Schema::hasColumn('users', 'password_changed_at') ? ['password_changed_at' => now()] : []));
                     self::revokeTokens($userId);
 
                     return 'Password changed. Their open sessions were signed out.';
@@ -515,6 +623,7 @@ class CompanyFeatures
                     if ($userId === $e->ctx->user->id) {
                         throw ValidationException::withMessages(['_' => 'You cannot disable your own login.']);
                     }
+                    self::guardAccount($e, $userId);
                     $status = DB::table('users')->where('id', $userId)->value('status') === 'active' ? 'inactive' : 'active';
                     DB::table('users')->where('id', $userId)->update(['status' => $status, 'updated_at' => now()]);
                     if ($status === 'inactive') {
@@ -563,11 +672,32 @@ class CompanyFeatures
                 },
             ],
         ];
+        $signOut = [
+            'signOut' => [
+                'label' => 'Sign out everywhere', 'icon' => 'log-out', 'admin' => true,
+                'confirm' => 'End every open session of this person? They must sign in again.',
+                'visible' => fn (array $row, ModuleEngine $e) => (int) $row['id'] !== $e->ctx->user->id,
+                'handle' => function (int $id, array $input, ModuleEngine $e) {
+                    self::guardAccount($e, $id);
+                    $count = DB::table('personal_access_tokens')->where('tokenable_type', User::class)->where('tokenable_id', $id)->count();
+                    self::revokeTokens($id);
+
+                    return "Signed out of {$count} session" . ($count === 1 ? '' : 's') . '.';
+                },
+            ],
+        ];
+        $userDelete = $defs['users']['delete'] ?? null;
         foreach (['users', 'staff'] as $key) {
             $defs[$key]['form'] = $userForm;
             $defs[$key]['create'] = $userCreate;
             $defs[$key]['update'] = $userUpdate;
-            $defs[$key]['rowActions'] = $accountActions + $unlinkEmployee;
+            $defs[$key]['rowActions'] = $accountActions + $signOut + $unlinkEmployee;
+            if ($userDelete) {
+                $defs[$key]['delete'] = function (int $id, ModuleEngine $e) use ($userDelete) {
+                    self::guardAccount($e, $id);
+                    $userDelete($id, $e);
+                };
+            }
         }
 
         // ---------------------------------------------------------------- employees (full profile)
@@ -1078,8 +1208,8 @@ class CompanyFeatures
         // HR / Manager / custom roles need these (old routes' `permission:` middleware); the
         // company owner always passes. See ModuleEngine::actionAllowed().
         $actionPermissions = [
-            'users' => ['resetPassword' => 'reset-password-users', 'toggleLogin' => 'toggle-status-users'],
-            'staff' => ['resetPassword' => 'reset-password-users', 'toggleLogin' => 'toggle-status-users'],
+            'users' => ['resetPassword' => 'reset-password-users', 'toggleLogin' => 'toggle-status-users', 'signOut' => 'edit-users'],
+            'staff' => ['resetPassword' => 'reset-password-users', 'toggleLogin' => 'toggle-status-users', 'signOut' => 'edit-users'],
             'employees' => ['resetPassword' => 'edit-employees', 'toggleLogin' => 'edit-employees'],
             'leave' => ['approve' => 'approve-leave-applications', 'reject' => 'reject-leave-applications'],
             'wfh' => ['approve' => 'approve-wfh-applications', 'reject' => 'reject-wfh-applications'],

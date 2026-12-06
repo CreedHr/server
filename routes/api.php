@@ -14,6 +14,8 @@ use App\Http\Controllers\Api\V1\PlatformController;
 use App\Http\Controllers\Api\V1\PlatformLanguagesController;
 use App\Http\Controllers\Api\V1\PlatformPaymentsController;
 use App\Http\Controllers\Api\V1\PlatformPermissionsController;
+use App\Http\Controllers\Api\V1\UserAdminController;
+use App\Http\Controllers\Api\V1\OrganizationController;
 use App\Http\Controllers\MediaController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
 use Illuminate\Support\Facades\Route;
@@ -46,6 +48,13 @@ Route::prefix('v1')->group(function () {
         Route::post('subscribe', [PublicController::class, 'subscribe'])->middleware('throttle:public-form');
         Route::get('translations/{locale}', [PublicController::class, 'translations']);
         Route::get('initial-locale', [PublicController::class, 'initialLocale']);
+        // candidate pre-boarding portal (the personal link is the credential)
+        Route::get('onboarding/{token}', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'show']);
+        Route::post('onboarding/{token}/offer', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'offer'])->middleware('throttle:onboarding-portal');
+        Route::post('onboarding/{token}/form', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'form'])->middleware('throttle:onboarding-portal');
+        Route::post('onboarding/{token}/tasks/{task}/upload', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'upload'])->whereNumber('task')->middleware('throttle:onboarding-portal');
+        Route::post('onboarding/{token}/tasks/{task}/acknowledge', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'acknowledge'])->whereNumber('task')->middleware('throttle:onboarding-portal');
+        Route::post('onboarding/{token}/submit', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'submit'])->middleware('throttle:onboarding-portal');
         Route::post('cookie-consent', [PublicController::class, 'cookieConsent'])->middleware('throttle:public-form');
 
         // careers portal (formerly Modules/Recruitment/Routes/careers.php)
@@ -158,6 +167,36 @@ Route::prefix('v1')->group(function () {
         Route::post('roles', [AccountController::class, 'storeRole']);
         Route::put('roles/{id}', [AccountController::class, 'updateRole'])->whereNumber('id');
         Route::delete('roles/{id}', [AccountController::class, 'destroyRole'])->whereNumber('id');
+        Route::get('roles/{id}/field-access', [AccountController::class, 'fieldAccess'])->whereNumber('id');
+        Route::put('roles/{id}/field-access', [AccountController::class, 'saveFieldAccess'])->whereNumber('id');
+
+        // user management configuration (per company): form fields, security policy, audit trail
+        Route::get('config/forms', [UserAdminController::class, 'forms']);
+        Route::get('config/forms/{module}', [UserAdminController::class, 'form']);
+        Route::post('config/forms/{module}/fields', [UserAdminController::class, 'storeField']);
+        Route::put('config/forms/{module}/fields/{key}', [UserAdminController::class, 'updateField']);
+        Route::delete('config/forms/{module}/fields/{key}', [UserAdminController::class, 'destroyField']);
+        Route::get('config/security', [UserAdminController::class, 'security']);
+        Route::put('config/security', [UserAdminController::class, 'saveSecurity']);
+        Route::get('audit-logs', [UserAdminController::class, 'auditLogs']);
+        Route::get('onboarding-tasks/{id}/download', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'download'])->whereNumber('id');
+        Route::get('support-access', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'index']);
+        Route::post('support-access', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'store']);
+        Route::delete('support-access/{id}', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'destroy'])->whereNumber('id');
+        Route::get('organization/overview', [OrganizationController::class, 'overview']);
+        Route::get('organization/chart', [OrganizationController::class, 'chart']);
+        Route::post('employee-documents', [\App\Http\Controllers\Api\V1\DocumentController::class, 'upload']);
+        Route::post('employee-documents/bulk', [\App\Http\Controllers\Api\V1\DocumentController::class, 'bulk']);
+        Route::get('employee-documents/zip', [\App\Http\Controllers\Api\V1\DocumentController::class, 'zip']);
+        Route::get('employee-documents/summary', [\App\Http\Controllers\Api\V1\DocumentController::class, 'summary']);
+        Route::get('employee-documents/options', [\App\Http\Controllers\Api\V1\DocumentController::class, 'options']);
+        Route::post('employee-documents/{id}/versions', [\App\Http\Controllers\Api\V1\DocumentController::class, 'addVersion'])->whereNumber('id');
+        Route::get('employee-documents/{id}/versions', [\App\Http\Controllers\Api\V1\DocumentController::class, 'versions'])->whereNumber('id');
+        Route::get('employee-documents/{id}/download', [\App\Http\Controllers\Api\V1\DocumentController::class, 'download'])->whereNumber('id');
+        Route::get('letters/merge-fields', [\App\Http\Controllers\Api\V1\DocumentController::class, 'mergeFields']);
+        Route::post('letter-templates/defaults', [\App\Http\Controllers\Api\V1\DocumentController::class, 'defaultTemplates']);
+        Route::get('letters/{id}/pdf', [\App\Http\Controllers\Api\V1\DocumentController::class, 'letterPdf'])->whereNumber('id');
+        Route::get('employees/{id}/timeline', [\App\Http\Controllers\Api\V1\EmployeeProfileController::class, 'timeline'])->whereNumber('id');
         Route::get('profile', [AccountController::class, 'profile']);
         Route::put('profile', [AccountController::class, 'updateProfile']);
         Route::post('profile/avatar', [AccountController::class, 'avatar']);

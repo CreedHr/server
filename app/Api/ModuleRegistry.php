@@ -116,8 +116,8 @@ class ModuleRegistry
                 $user = new User();
                 $user->name = $name;
                 $user->email = $email;
-                if (! empty($input['password']) && mb_strlen((string) $input['password']) < 8) {
-                    throw ValidationException::withMessages(['password' => 'Password must be at least 8 characters.']);
+                if (! empty($input['password'])) {
+                    PasswordPolicy::assert((string) $input['password'], $e->ctx->companyId);
                 }
                 $user->password = Hash::make((string) (empty($input['password']) ? Str::random(16) : $input['password']));
                 $user->type = $type;
@@ -135,7 +135,7 @@ class ModuleRegistry
                 $user->save();
                 if ($type === 'company') {
                     defaultRoleAndSetting($user);
-                } elseif ($role = Role::where('name', $type)->first()) {
+                } elseif ($role = TenantRoles::find($e->ctx, $type)) { // never another company's role
                     $user->assignRole($role);
                 }
 
@@ -259,9 +259,7 @@ class ModuleRegistry
                 if ($accountId) {
                     $userId = $accountId;
                     $linked = User::find($accountId);
-                    $employeeRole = Role::where('name', 'employee')
-                        ->where(fn ($q) => $q->whereNull('created_by')->orWhereIn('created_by', $e->ctx->companyUserIds))
-                        ->first();
+                    $employeeRole = TenantRoles::find($e->ctx, 'employee');
                     if ($linked && $employeeRole && ! $linked->hasRole('employee')) {
                         // additive: the person's HR/Manager role is preserved
                         $linked->assignRole($employeeRole);
@@ -269,11 +267,8 @@ class ModuleRegistry
                 } else {
                     $userId = $userCreate('employee')($userInput + ['role' => 'Employee'], $e);
                 }
-                $next = (int) DB::table('employees')->whereIn('created_by', $e->ctx->companyUserIds)->count() + 1;
-                $prefix = 'EMP' . ($e->ctx->companyId ?? 0) . '-';
-                do {
-                    $code = $prefix . str_pad((string) $next++, 4, '0', STR_PAD_LEFT);
-                } while (DB::table('employees')->where('employee_id', $code)->exists());
+                // company / branch / department numbering series (legacy EMP{id}-0001 without one)
+                $code = EmployeeCode::next($e->ctx, $empRow['branch_id'] ?? null, $empRow['department_id'] ?? null);
                 $empRow += ['user_id' => $userId, 'employee_id' => $code];
 
                 return (int) DB::table('employees')->insertGetId($e->autofill('employees', $empRow));
@@ -281,10 +276,9 @@ class ModuleRegistry
 
             $userId = (int) DB::table('employees')->where('id', $id)->value('user_id');
             if (! empty($userInput['password'])) {
-                if (mb_strlen((string) $userInput['password']) < 8) {
-                    throw ValidationException::withMessages(['password' => 'Password must be at least 8 characters.']);
-                }
-                DB::table('users')->where('id', $userId)->update(['password' => Hash::make((string) $userInput['password'])]);
+                PasswordPolicy::assert((string) $userInput['password'], $e->ctx->companyId);
+                DB::table('users')->where('id', $userId)->update(['password' => Hash::make((string) $userInput['password'])]
+                    + (AccessScope::ready() ? ['password_changed_at' => now()] : []));
             }
             unset($userInput['password']);
             $userUpdate($userId, $userInput, $e);
@@ -1549,16 +1543,18 @@ class ModuleRegistry
                 },
                 'delete' => $userDelete,
                 'rowActions' => [
+                    // client confidentiality: only with the client's support access grant (SupportAccess)
                     'loginAs' => [
-                        'label' => 'Login as company', 'icon' => 'log-in',
-                        'visible' => fn (array $row) => $row['status'] === 'Active',
-                        'handle' => function (int $id) {
-                            $company = User::findOrFail($id);
-                            $token = $company->createToken('impersonated-by:' . auth()->id())->plainTextToken;
+                        'label' => 'Open support session', 'icon' => 'log-in',
+                        'confirm' => 'Open a support session in this client account? Sensitive data stays masked and every action is shown in the client audit log.',
+                        'visible' => fn (array $row) => $row['status'] === 'Active' && ! empty($row['supportAccess']),
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $session = SupportAccess::openSession($e->ctx, $id);
 
                             return [
-                                'message' => "Signed in as {$company->name}",
-                                'data' => ['impersonate' => ['token' => $token] + \App\Http\Controllers\Api\V1\AuthController::payloadFor($company)],
+                                'message' => "Support session opened in {$session['company']->name} (until " . date('d M H:i', strtotime($session['expiresAt'])) . ')',
+                                'data' => ['impersonate' => ['token' => $session['token'], 'support' => true, 'supportUntil' => $session['expiresAt']]
+                                    + \App\Http\Controllers\Api\V1\AuthController::payloadFor($session['company'])],
                             ];
                         },
                     ],
@@ -2065,6 +2061,6 @@ class ModuleRegistry
             ],
         ];
 
-        return EmployeePrivacy::apply(CompanyFeatures::apply($defs));
+        return EmployeePrivacy::apply(SupportAccess::apply(Onboarding::apply(DocumentCenter::apply(EmployeeMaster::apply(OrgSetup::apply(CompanyFeatures::apply($defs)))))));
     }
 }

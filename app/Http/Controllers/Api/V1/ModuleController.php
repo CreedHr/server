@@ -49,8 +49,22 @@ class ModuleController extends Controller
             $pages[$page] = match ($ctx->tier) {
                 'superadmin', 'company' => true,
                 'staff' => $ctx->can($permissions),
-                default => in_array($page, ['calendar', 'mediaLibrary'], true),
+                default => in_array($page, ['calendar', 'mediaLibrary', 'orgChart'], true),
             };
+        }
+        // company configuration pages have no meaning for the platform account
+        if ($ctx->isSuperAdmin()) {
+            $pages['formFields'] = false;
+            $pages['security'] = false;
+            $pages['orgChart'] = false;
+            $pages['supportAccess'] = false;
+        }
+        // Organization Setup dashboard: anyone (except employees) who can read one company master
+        $pages['orgSetup'] = ! $ctx->isSuperAdmin() && ! $ctx->isEmployee()
+            && collect(\App\Api\OrgSetup::MASTERS)->contains(fn ($k) => $out[$k]['read'] ?? false);
+        // a support session can never grant or extend its own access
+        if ($ctx->support) {
+            $pages['supportAccess'] = false;
         }
         $pages['admin'] = $ctx->isSuperAdmin();
         // clock in / out card: only for accounts with a real employee profile the server can
@@ -66,7 +80,8 @@ class ModuleController extends Controller
         $engine = $this->engine($request, $module);
         $engine->authorize('read');
 
-        return response()->json($engine->list($request->only(['search', 'status', 'page', 'pageSize', 'sortBy', 'sortDir', 'dateFrom', 'dateTo'])));
+        return response()->json($engine->list($request->only(['search', 'status', 'page', 'pageSize', 'sortBy', 'sortDir', 'dateFrom', 'dateTo',
+            'employeeUserId', 'parentId'])));
     }
 
     public function meta(Request $request, string $module): JsonResponse

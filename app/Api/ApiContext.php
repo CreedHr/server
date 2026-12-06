@@ -9,7 +9,7 @@ use Illuminate\Support\Facades\DB;
  * Who is calling the API and which tenant (company) they belong to.
  *
  * Role tiers used by the API:
- *   superadmin – platform owner: full access to platform modules, read-only on tenant data
+ *   superadmin – platform owner: platform modules only; no access to client (tenant) data
  *   company    – company owner ("Company Admin" in the SPA)
  *   staff      – hr / manager / any custom company role ("HR" in the SPA): everything is
  *                checked against the role's spatie permissions (PermissionMap)
@@ -29,6 +29,8 @@ class ApiContext
     public readonly ?int $companyId;
     /** @var int[] the company user id plus every user it created */
     public readonly array $companyUserIds;
+    /** True while platform support works in this account through a client-granted support session. */
+    public readonly bool $support;
 
     public function __construct(User $user)
     {
@@ -42,6 +44,7 @@ class ApiContext
                 [$this->companyId],
                 DB::table('users')->where('created_by', $this->companyId)->pluck('id')->all()
             ));
+        $this->support = $this->tier !== 'superadmin' && SupportAccess::session($user) !== null;
     }
 
     public static function tierOf(User $user): string

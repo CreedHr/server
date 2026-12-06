@@ -25,6 +25,21 @@ class PermissionMap
         'subscriptionPlans' => 'plans',
         'companies' => 'companies',
         'travel' => 'trips',
+        // employee profile sections and job history follow the employee master's permissions
+        'employeeFamily' => 'employees',
+        'employeeEducation' => 'employees',
+        'employeeExperience' => 'employees',
+        'employeeCertifications' => 'employees',
+        'employeeSkills' => 'employees',
+        'emergencyContacts' => 'employees',
+        'jobChanges' => 'employees',
+        // employee files and letters are part of the employee record; templates reuse document-templates
+        'employeeDocuments' => 'employees',
+        'letters' => 'employees',
+        'letterTemplates' => 'document-templates',
+        // onboarding creates employees: it follows the employee master's permissions
+        'onboarding' => 'employees',
+        'onboardingTasks' => 'employees',
     ];
 
     /** Fully custom permission sets. */
@@ -91,6 +106,11 @@ class PermissionMap
         'mediaLibrary' => ['manage-media', 'view-media', 'manage-any-media', 'manage-own-media'],
         'calendar' => ['manage-calendar', 'view-calendar'],
         'integrations' => ['manage-integrations', 'view-integrations'],
+        'formFields' => ['manage-form-fields'],
+        'auditLogs' => ['view-audit-logs'],
+        'security' => ['manage-security-settings'],
+        'supportAccess' => ['manage-security-settings'],
+        'orgChart' => ['view-employees', 'manage-employees', 'manage-any-employees', 'manage-own-employees'],
     ];
 
     /** Settings group → permission that unlocks it (old SettingsController). */

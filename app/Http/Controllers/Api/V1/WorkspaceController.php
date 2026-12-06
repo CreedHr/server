@@ -34,7 +34,8 @@ class WorkspaceController extends Controller
     /** Restrict a query on alias `$a` to the caller's tenant (no-op for super admin). */
     private function tenant(Builder $q, ApiContext $ctx, string $a = 't'): Builder
     {
-        return $ctx->isSuperAdmin() ? $q : $q->whereIn("{$a}.created_by", $ctx->companyUserIds);
+        // the platform never sees client rows (aggregates for the super admin come from adminOverview)
+        return $ctx->isSuperAdmin() ? $q->whereRaw('1 = 0') : $q->whereIn("{$a}.created_by", $ctx->companyUserIds);
     }
 
     // ------------------------------------------------------------------ dashboard
