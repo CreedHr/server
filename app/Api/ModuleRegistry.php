@@ -562,6 +562,8 @@ class ModuleRegistry
                     'checkIn' => F::time('clock_in'),
                     'checkOut' => F::time('clock_out'),
                     'hours' => F::num('total_hours'),
+                    // read-only: the place name, else the GPS point captured at clock in
+                    'location' => F::expr("coalesce(t.clock_in_location, case when t.clock_in_latitude is not null then concat(round(t.clock_in_latitude, 5), ', ', round(t.clock_in_longitude, 5)) end)"),
                 ],
                 'status' => F::statusCol(),
                 'derive' => function (array $row) {

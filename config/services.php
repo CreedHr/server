@@ -28,6 +28,14 @@ return [
         'key' => env('RESEND_KEY'),
     ],
 
+    // attendance punches: GPS point → place name (App\Api\ReverseGeocoder)
+    'geocoding' => [
+        'enabled' => env('GEOCODING_ENABLED', true),
+        'google_key' => env('GOOGLE_GEOCODING_KEY'),
+        'nominatim_url' => env('NOMINATIM_URL', 'https://nominatim.openstreetmap.org/reverse'),
+        'user_agent' => env('GEOCODING_USER_AGENT'),
+    ],
+
     'slack' => [
         'notifications' => [
             'bot_user_oauth_token' => env('SLACK_BOT_USER_OAUTH_TOKEN'),

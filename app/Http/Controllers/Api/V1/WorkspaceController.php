@@ -290,6 +290,9 @@ class WorkspaceController extends Controller
     {
         $user = $request->user();
         $record = DB::table('attendance_records')->where('employee_id', $user->id)->where('date', now()->toDateString())->first();
+        if ($record) {
+            $record = $this->nameMissingLocations($record);
+        }
         $shift = DB::table('employees as e')->join('shifts as s', 's.id', '=', 'e.shift_id')->where('e.user_id', $user->id)
             ->first(['s.name', 's.start_time', 's.end_time', 's.grace_period']);
         $branch = DB::table('employees as e')->join('branches as b', 'b.id', '=', 'e.branch_id')->where('e.user_id', $user->id)->value('b.name');
@@ -357,7 +360,7 @@ class WorkspaceController extends Controller
             'status' => 'present',
             'clock_in_latitude' => $loc['latitude'] ?? null,
             'clock_in_longitude' => $loc['longitude'] ?? null,
-            'clock_in_location' => $loc['location'] ?? null,
+            'clock_in_location' => self::placeName($loc),
             'updated_at' => $now,
         ];
 
@@ -401,11 +404,54 @@ class WorkspaceController extends Controller
             'status' => $status,
             'clock_out_latitude' => $loc['latitude'] ?? null,
             'clock_out_longitude' => $loc['longitude'] ?? null,
-            'clock_out_location' => $loc['location'] ?? null,
+            'clock_out_location' => self::placeName($loc),
             'updated_at' => $now,
         ]);
 
         return response()->json(['record' => $this->attendanceRow(DB::table('attendance_records')->find($record->id))]);
+    }
+
+    /** Readable place for a punch: the geocoded name, else what the client sent (coordinates). */
+    private static function placeName(array $loc): ?string
+    {
+        if (isset($loc['latitude'], $loc['longitude'])) {
+            $name = \App\Api\ReverseGeocoder::name((float) $loc['latitude'], (float) $loc['longitude']);
+            if ($name) {
+                return $name;
+            }
+        }
+
+        return $loc['location'] ?? null;
+    }
+
+    /** True when a stored location is empty or only "lat, lng" (no place name yet). */
+    private static function needsName(?string $location): bool
+    {
+        return $location === null || $location === '' || preg_match('/^-?\d+(\.\d+)?,\s*-?\d+(\.\d+)?/', $location) === 1;
+    }
+
+    /** Fill in place names for today's punches saved before geocoding existed (or when it failed). */
+    private function nameMissingLocations(object $record): object
+    {
+        $patch = [];
+        foreach (['in', 'out'] as $kind) {
+            $lat = $record->{"clock_{$kind}_latitude"} ?? null;
+            $lng = $record->{"clock_{$kind}_longitude"} ?? null;
+            if ($lat !== null && $lng !== null && self::needsName($record->{"clock_{$kind}_location"} ?? null)) {
+                $name = \App\Api\ReverseGeocoder::name((float) $lat, (float) $lng);
+                if ($name) {
+                    $patch["clock_{$kind}_location"] = $name;
+                }
+            }
+        }
+        if ($patch) {
+            DB::table('attendance_records')->where('id', $record->id)->update($patch);
+            foreach ($patch as $column => $value) {
+                $record->{$column} = $value;
+            }
+        }
+
+        return $record;
     }
 
     private function attendanceRow(object $r): array
