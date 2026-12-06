@@ -24,7 +24,7 @@ class SendApplicationNotifications implements ShouldQueue
             'application_code' => $application->application_code,
             'job_title' => $job?->title,
             'candidate_name' => trim(($profile?->first_name ?? '').' '.($profile?->last_name ?? '')),
-            'track_url' => route('careers.track', [
+            'track_url' => route('api.careers.track', [
                 'code' => $application->application_code,
                 'email' => $profile?->email,
             ]),

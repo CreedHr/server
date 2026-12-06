@@ -6,6 +6,7 @@ use App\Services\MailConfigService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Route;
 use Modules\Recruitment\Jobs\SendRecruitmentNotificationJob;
 use Modules\Recruitment\Models\RecruitmentNotification;
 
@@ -101,6 +102,24 @@ class RecruitmentNotificationService
     }
 
     /**
+     * Public tracking link. The marketing careers portal was replaced by the public API, so the
+     * link now points at the API endpoint that returns the application status as JSON.
+     */
+    private function trackUrl(array $payload): string
+    {
+        $params = array_filter([
+            'code' => $payload['application_code'] ?? null,
+            'email' => $payload['candidate_email'] ?? null,
+        ]);
+
+        if (Route::has('api.careers.track')) {
+            return route('api.careers.track', $params);
+        }
+
+        return url('/api/v1/public/careers/track' . ($params ? '?' . http_build_query($params) : ''));
+    }
+
+    /**
      * @return array{subject: string, body: string}
      */
     public function buildMessage(string $event, array $payload, ?string $recipientName = null): array
@@ -116,7 +135,7 @@ class RecruitmentNotificationService
                     __('Thank you for applying for :job. Your application code is :code. Track your status at :url.', [
                         'job' => e($payload['job_title'] ?? ''),
                         'code' => e($payload['application_code'] ?? ''),
-                        'url' => e($payload['track_url'] ?? route('careers.track')),
+                        'url' => e($payload['track_url'] ?? $this->trackUrl($payload)),
                     ])
                 ),
             ],

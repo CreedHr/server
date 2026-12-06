@@ -50,7 +50,7 @@ Route::prefix('v1')->group(function () {
 
         // careers portal (formerly Modules/Recruitment/Routes/careers.php)
         Route::get('careers', [CareersController::class, 'index']);
-        Route::get('careers/track', [CareersController::class, 'track']);
+        Route::get('careers/track', [CareersController::class, 'track'])->name('api.careers.track');
         Route::get('careers/{slug}', [CareersController::class, 'show']);
         Route::post('careers/{jobPosting}/apply', [CareersController::class, 'apply'])
             ->whereNumber('jobPosting')->middleware('throttle:public-form');
