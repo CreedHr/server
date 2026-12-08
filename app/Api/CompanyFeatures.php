@@ -758,7 +758,9 @@ class CompanyFeatures
                 $leave = \App\Models\LeaveApplication::findOrFail($id);
                 $balance = \App\Models\LeaveBalance::where('employee_id', $leave->employee_id)
                     ->where('leave_type_id', $leave->leave_type_id)->where('year', now()->year)->first();
-                if ($balance && (float) $leave->total_days > 0 && (float) $balance->remaining_days < (float) $leave->total_days) {
+                // the leave policy may allow the balance to go negative (LeaveEngine)
+                $negative = LeaveEngine::ready() ? LeaveEngine::negativeLimit((int) $leave->employee_id, (int) $leave->leave_type_id) : 0;
+                if ($balance && (float) $leave->total_days > 0 && (float) $balance->remaining_days + $negative < (float) $leave->total_days) {
                     throw ValidationException::withMessages(['_' => "Cannot approve: insufficient leave balance. Available {$balance->remaining_days} days, requested {$leave->total_days}."]);
                 }
                 $leave->update(['status' => 'approved', 'manager_comments' => $input['comments'] ?? null, 'approved_by' => auth()->id(), 'approved_at' => now()]);

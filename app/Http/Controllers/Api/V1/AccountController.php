@@ -450,13 +450,18 @@ class AccountController extends Controller
             $q->whereIn('created_by', $ctx->companyUserIds);
         }
         $payslip = $q->firstOrFail();
-        if (! $payslip->file_path || ! Storage::disk('public')->exists($payslip->file_path)) {
+        if ($payslip->file_path && ! Storage::disk('local')->exists($payslip->file_path) && Storage::disk('public')->exists($payslip->file_path)) {
+            // older payslips were written to the public disk: move them out of the web root
+            Storage::disk('local')->put($payslip->file_path, Storage::disk('public')->get($payslip->file_path));
+            Storage::disk('public')->delete($payslip->file_path);
+        }
+        if (! $payslip->file_path || ! Storage::disk('local')->exists($payslip->file_path)) {
             $payslip->generatePDF();
         }
         if ($ctx->isEmployee()) {
             $payslip->markAsDownloaded();
         }
 
-        return Storage::disk('public')->download($payslip->file_path, 'payslip-' . $payslip->payslip_number . '.pdf');
+        return Storage::disk('local')->download($payslip->file_path, 'payslip-' . $payslip->payslip_number . '.pdf');
     }
 }

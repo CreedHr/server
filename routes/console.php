@@ -81,3 +81,75 @@ Artisan::command('onboarding:reminders', function () {
 })->purpose('Remind joiners about pending pre-boarding tasks');
 
 Schedule::command('onboarding:reminders')->dailyAt('09:30')->withoutOverlapping();
+
+/** Probation: open confirmation reviews 15 days ahead, or auto-confirm when the rule needs no review. */
+Artisan::command('lifecycle:daily', function () {
+    [$reviews, $confirmed] = \App\Api\Lifecycle::runProbation();
+    $this->info("Opened {$reviews} confirmation review(s); auto-confirmed {$confirmed} employee(s).");
+})->purpose('Probation confirmation reviews and auto-confirmation');
+
+Schedule::command('lifecycle:daily')->dailyAt('07:00')->withoutOverlapping();
+
+/** Attendance: process yesterday for every company (absent, weekend, holiday, half day, miss punch, overtime). */
+Artisan::command('attendance:process {date?}', function (?string $date = null) {
+    $date ??= now()->subDay()->toDateString();
+    foreach (\Illuminate\Support\Facades\DB::table('users')->where('type', 'company')->pluck('id') as $companyId) {
+        $counts = \App\Api\Attendance::processDay((int) $companyId, $date);
+        $this->info("Company {$companyId} {$date}: " . json_encode($counts));
+    }
+})->purpose('Process attendance for a day (default: yesterday)');
+
+/** Leave: credit monthly / quarterly / yearly accruals (each period once). */
+Artisan::command('leave:accrue {date?}', function (?string $date = null) {
+    $this->info('Leave accrual credits: ' . \App\Api\LeaveEngine::accrue($date));
+})->purpose('Credit leave accruals for the current period');
+
+/** Leave: carry forward and lapse balances of a finished year. */
+Artisan::command('leave:year-end {year?}', function (?int $year = null) {
+    [$carried, $lapsed] = \App\Api\LeaveEngine::yearEnd((int) ($year ?? now()->subYear()->year));
+    $this->info("Carried forward {$carried} balance(s); lapsed {$lapsed}.");
+})->purpose('Year-end carry forward and lapse of leave balances');
+
+/** Leave: lapse comp offs that were not used before their expiry. */
+Artisan::command('leave:lapse-comp-off', function () {
+    $this->info('Comp offs lapsed: ' . \App\Api\LeaveEngine::lapseCompOffs());
+})->purpose('Lapse expired comp offs');
+
+Schedule::command('attendance:process')->dailyAt('02:00')->withoutOverlapping();
+Schedule::command('leave:accrue')->dailyAt('01:00')->withoutOverlapping();
+Schedule::command('leave:year-end')->yearlyOn(1, 1, '00:30')->withoutOverlapping();
+Schedule::command('leave:lapse-comp-off')->dailyAt('01:30')->withoutOverlapping();
+
+/** Compliance: alert company owners about challans / returns due within 3 days or overdue. */
+Artisan::command('compliance:alerts', function () {
+    if (! \App\Api\Payroll::ready()) {
+        return;
+    }
+    $this->info('Compliance alerts sent: ' . \App\Api\PayrollControl::alerts());
+})->purpose('Alert about compliance items that are due soon or overdue');
+
+/** Compliance: add the financial year's 24Q quarters and Form 16 to every company's calendar. */
+Artisan::command('compliance:calendar', function () {
+    if (! \App\Api\Payroll::ready()) {
+        return;
+    }
+    $fy = \App\Api\Statutory::fy(now()->toDateString());
+    $companies = \Illuminate\Support\Facades\DB::table('users')->where('type', 'company')->pluck('id');
+    foreach ($companies as $id) {
+        \App\Api\PayrollControl::ensureCalendar((int) $id, $fy);
+    }
+    $this->info("Compliance calendar {$fy} ready for {$companies->count()} company(ies).");
+})->purpose('Create the yearly compliance calendar items');
+
+Schedule::command('compliance:alerts')->dailyAt('08:00')->withoutOverlapping();
+Schedule::command('compliance:calendar')->monthlyOn(1, '00:45')->withoutOverlapping();
+
+/** Assets: overdue returns (holder) and warranty / AMC / insurance / compliance / service dates 30, 7 and 0 days ahead (company). */
+Artisan::command('assets:alerts', function () {
+    if (! \App\Api\AssetManagement::ready()) {
+        return;
+    }
+    $this->info('Asset alerts sent: ' . \App\Api\AssetManagement::alerts());
+})->purpose('Alert about overdue asset returns and expiring warranties, AMCs, insurance and compliance');
+
+Schedule::command('assets:alerts')->dailyAt('08:15')->withoutOverlapping();

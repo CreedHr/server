@@ -342,7 +342,15 @@ class WorkspaceController extends Controller
         }
 
         $emp = DB::table('employees')->where('user_id', $user->id)->first();
-        $shift = $emp?->shift_id ? DB::table('shifts')->find($emp->shift_id) : null;
+        $attendanceReady = \App\Api\Attendance::ready();
+        // the day's roster shift wins over the default shift; a locked month or a geofence can refuse the punch
+        $shift = $attendanceReady ? \App\Api\Attendance::shiftFor((int) $user->id, $today)
+            : ($emp?->shift_id ? DB::table('shifts')->find($emp->shift_id) : null);
+        $geo = ['off', null];
+        if ($attendanceReady) {
+            \App\Api\Attendance::assertOpen(\App\Api\Attendance::companyOf((int) $user->id), $today, 'clock');
+            $geo = \App\Api\Attendance::geofence((int) $user->id, isset($loc['latitude']) ? (float) $loc['latitude'] : null, isset($loc['longitude']) ? (float) $loc['longitude'] : null);
+        }
         $now = now();
         $isLate = false;
         if ($shift) {
@@ -364,6 +372,11 @@ class WorkspaceController extends Controller
             'clock_in_location' => self::placeName($loc),
             'updated_at' => $now,
         ];
+        if ($attendanceReady) {
+            $row['shift_id'] = $shift->id ?? ($emp->shift_id ?? null);
+            $row += ['punch_source' => 'web', 'geo_status' => $geo[0] === 'off' ? null : $geo[0],
+                'geo_distance_m' => $geo[1], 'late_minutes' => \App\Api\Attendance::lateMinutes($shift, $today, $now->format('H:i:s'))];
+        }
 
         if ($existing) {
             DB::table('attendance_records')->where('id', $existing->id)->update($row);

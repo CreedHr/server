@@ -2061,6 +2061,6 @@ class ModuleRegistry
             ],
         ];
 
-        return EmployeePrivacy::apply(SupportAccess::apply(Onboarding::apply(DocumentCenter::apply(EmployeeMaster::apply(OrgSetup::apply(CompanyFeatures::apply($defs)))))));
+        return EmployeePrivacy::apply(SupportAccess::apply(AssetManagement::apply(Performance::apply(TravelExpense::apply(Payroll::apply(LeaveEngine::apply(Attendance::apply(Lifecycle::apply(Onboarding::apply(DocumentCenter::apply(EmployeeMaster::apply(OrgSetup::apply(CompanyFeatures::apply($defs))))))))))))));
     }
 }

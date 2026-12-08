@@ -48,6 +48,8 @@ Route::prefix('v1')->group(function () {
         Route::post('subscribe', [PublicController::class, 'subscribe'])->middleware('throttle:public-form');
         Route::get('translations/{locale}', [PublicController::class, 'translations']);
         Route::get('initial-locale', [PublicController::class, 'initialLocale']);
+        // biometric devices push punches (device token in X-Device-Token)
+        Route::post('attendance/punch', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'punch'])->middleware('throttle:onboarding-portal');
         // candidate pre-boarding portal (the personal link is the credential)
         Route::get('onboarding/{token}', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'show']);
         Route::post('onboarding/{token}/offer', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'offer'])->middleware('throttle:onboarding-portal');
@@ -180,6 +182,29 @@ Route::prefix('v1')->group(function () {
         Route::put('config/security', [UserAdminController::class, 'saveSecurity']);
         Route::get('audit-logs', [UserAdminController::class, 'auditLogs']);
         Route::get('onboarding-tasks/{id}/download', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'download'])->whereNumber('id');
+        Route::post('attendance/import', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'import']);
+        Route::post('attendance/process', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'process']);
+        Route::get('attendance/summary', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'summary']);
+        Route::get('attendance/calendar', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'calendar']);
+        Route::get('attendance/team-calendar', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'teamCalendar']);
+        Route::post('attendance/roster/bulk', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'rosterBulk']);
+        Route::get('payroll/runs/{id}/summary', [\App\Http\Controllers\Api\V1\PayrollController::class, 'summary'])->whereNumber('id');
+        Route::get('payroll/runs/{id}/reports/{type}', [\App\Http\Controllers\Api\V1\PayrollController::class, 'report'])->whereNumber('id');
+        Route::get('payroll/reports/ctc-master', [\App\Http\Controllers\Api\V1\PayrollController::class, 'ctcMaster']);
+        Route::post('payroll/simulate', [\App\Http\Controllers\Api\V1\PayrollController::class, 'simulate']);
+        Route::get('payroll/tax-sheet', [\App\Http\Controllers\Api\V1\PayrollController::class, 'taxSheet']);
+        Route::get('payroll/compliance', [\App\Http\Controllers\Api\V1\PayrollController::class, 'compliance']);
+        Route::post('expenses/{id}/receipt', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'upload'])->whereNumber('id');
+        Route::get('expenses/{id}/receipt', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'download'])->whereNumber('id');
+        Route::get('expenses/export', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'export']);
+        Route::get('performance/appraisals/{id}', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'show'])->whereNumber('id');
+        Route::post('performance/appraisals/{id}/review', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'review'])->whereNumber('id');
+        Route::get('performance/calibration', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'calibration']);
+        Route::get('analytics/workforce', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'workforce']);
+        Route::get('assets/dashboard', [\App\Http\Controllers\Api\V1\AssetController::class, 'dashboard']);
+        Route::get('assets/reports/{type}', [\App\Http\Controllers\Api\V1\AssetController::class, 'report']);
+        Route::get('travel/approvals', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'approvals']);
+        Route::get('lifecycle/exit-analytics', [\App\Http\Controllers\Api\V1\LifecycleController::class, 'exitAnalytics']);
         Route::get('support-access', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'index']);
         Route::post('support-access', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'store']);
         Route::delete('support-access/{id}', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'destroy'])->whereNumber('id');

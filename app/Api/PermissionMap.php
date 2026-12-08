@@ -40,6 +40,44 @@ class PermissionMap
         // onboarding creates employees: it follows the employee master's permissions
         'onboarding' => 'employees',
         'onboardingTasks' => 'employees',
+        // lifecycle records belong to the employee master
+        'confirmationReviews' => 'employees',
+        'separations' => 'employees',
+        'separationTasks' => 'employees',
+        // attendance setup and requests reuse the existing attendance permissions
+        'attendanceDevices' => 'attendance-policies',
+        'attendanceLocks' => 'attendance-policies',
+        'shiftRosters' => 'shifts',
+        'onDuty' => 'attendance-regularizations',
+        'compOffs' => 'attendance-regularizations',
+        'leaveLedger' => 'leave-balances',
+        // payroll masters and inputs reuse the existing salary / payroll permissions
+        'salaryStructures' => 'salary-components',
+        'statutoryRules' => 'salary-components',
+        'salaryRevisions' => 'employee-salaries',
+        'taxDeclarations' => 'employee-salaries',
+        'payrollEntries' => 'payroll-runs',
+        'payrollAdjustments' => 'payroll-runs',
+        'employeeLoans' => 'payroll-runs',
+        'complianceItems' => 'payroll-runs',
+        // travel masters follow the trips permissions
+        'expenseCategories' => 'trips',
+        'travelPolicies' => 'trips',
+        'travelBudgets' => 'trips',
+        // performance libraries follow the indicators permissions; reviews, feedback and plans the review permissions
+        'goalLibrary' => 'performance-indicators',
+        'competencies' => 'performance-indicators',
+        'feedbackRequests' => 'employee-reviews',
+        'continuousFeedback' => 'employee-reviews',
+        'oneOnOnes' => 'employee-reviews',
+        'pipPlans' => 'employee-reviews',
+        'successionPlans' => 'employee-reviews',
+        'developmentPlans' => 'employee-goals',
+        // asset requests, damage reports and history follow the assets permissions
+        'assetRequests' => 'assets',
+        'assetDamages' => 'assets',
+        'assetTransfers' => 'assets',
+        'assetVerifications' => 'assets',
     ];
 
     /** Fully custom permission sets. */
@@ -53,7 +91,7 @@ class PermissionMap
 
         return match ($key) {
             'applications', 'pipelines', 'campusDrives', 'colleges', 'vendors' => $recruitment,
-            'expenses' => ['read' => ['view-trips', 'manage-trip-expenses', 'manage-any-trips', 'manage-own-trips'],
+            'expenses', 'expenseClaims' => ['read' => ['view-trips', 'manage-trip-expenses', 'manage-any-trips', 'manage-own-trips'],
                 'create' => ['manage-trip-expenses'], 'update' => ['manage-trip-expenses'], 'delete' => ['manage-trip-expenses'],
                 'any' => 'manage-any-trips', 'own' => 'manage-own-trips'],
             'assetMaintenance' => ['read' => ['manage-asset-maintenance', 'view-assets'],
@@ -111,6 +149,7 @@ class PermissionMap
         'security' => ['manage-security-settings'],
         'supportAccess' => ['manage-security-settings'],
         'orgChart' => ['view-employees', 'manage-employees', 'manage-any-employees', 'manage-own-employees'],
+        'analytics' => ['view-employees', 'manage-employees', 'manage-any-employees'],
     ];
 
     /** Settings group → permission that unlocks it (old SettingsController). */

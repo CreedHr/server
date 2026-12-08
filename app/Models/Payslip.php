@@ -89,12 +89,19 @@ class Payslip extends BaseModel
             'deductions' => $payrollEntry->deductions_breakdown ?? [],
         ];
 
-        $pdf = Pdf::loadView('payslips.template', $data);
+        // statutory engine entries (PF / ESIC / PT / TDS lines) use the statutory payslip
+        if ((int) ($payrollEntry->engine ?? 1) === 2) {
+            $data['lines'] = json_decode((string) $payrollEntry->getRawOriginal('lines'), true) ?: [];
+            $data['employeeRecord'] = \Illuminate\Support\Facades\DB::table('employees')->where('user_id', $payrollEntry->employee_id)->first();
+            $data['companyName'] = \Illuminate\Support\Facades\DB::table('users')->where('id', companyId((int) $payrollEntry->employee_id) ?? 0)->value('name');
+        }
+        $pdf = Pdf::loadView((int) ($payrollEntry->engine ?? 1) === 2 ? 'payslips.statutory' : 'payslips.template', $data);
         
         $fileName = 'payslip-' . $this->payslip_number . '.pdf';
         $filePath = 'payslips/' . $fileName;
         
-        Storage::disk('public')->put($filePath, $pdf->output());
+        // salary data is confidential: payslips live on the private disk and are only streamed after an access check
+        Storage::disk('local')->put($filePath, $pdf->output());
         
         $this->update(['file_path' => $filePath]);
         

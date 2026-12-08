@@ -395,6 +395,10 @@ class ModuleEngine
                 unset($out[$key]);
             }
         }
+        // per-viewer presentation (e.g. 360° feedback content hidden from the person it is about)
+        if (isset($this->def['present'])) {
+            $out = ($this->def['present'])($out, $this);
+        }
 
         return $out;
     }

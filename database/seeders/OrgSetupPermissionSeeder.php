@@ -14,5 +14,6 @@ class OrgSetupPermissionSeeder extends Seeder
     {
         \App\Api\OrgPermissions::sync();
         \App\Api\EmployeePermissions::sync();
+        \App\Api\PayrollPermissions::sync();
     }
 }

@@ -53,7 +53,7 @@ class LetterService
         [$subject, $body, $missing] = self::renderFor($e->ctx, $userId, $template, $extra, null);
         $row = [
             'employee_id' => $userId, 'template_id' => $template->id, 'letter_type' => $template->letter_type, 'subject' => $subject,
-            'body' => $body, 'extra' => json_encode($extra + ($missing ? ['__missing' => implode(', ', $missing)] : [])),
+            'body' => $body, 'extra' => json_encode((object) ($extra + ($missing ? ['__missing' => implode(', ', $missing)] : []))), // always a JSON object
             'requires_acknowledgement' => (bool) $template->requires_acknowledgement, 'updated_at' => now(),
         ];
         if ($letter) {

@@ -525,11 +525,12 @@ class Lifecycle
                 }
                 $input['type'] ??= 'end_of_contract';
                 $input['noticeDate'] ??= now()->toDateString();
-                $row = $e->toDbRow($input, true);
-                if (empty($row['employee_id']) || empty($row['last_working_day'])) {
+                $row = $e->toDbRow($input, false); // creating checks happen in createCase()
+                if ($e->blank($input['employee'] ?? null) || $e->blank($input['lastWorkingDay'] ?? null)) {
                     throw ValidationException::withMessages(['lastWorkingDay' => 'Choose the employee and the last working day.']);
                 }
-                $type = $row['separation_type'] ?? 'end_of_contract';
+                $type = F::matchValue((string) $input['type'], self::TYPES)
+                    ?? throw ValidationException::withMessages(['type' => 'Choose a valid separation type.']);
                 unset($row['employee_id'], $row['separation_type'], $row['notice_date'], $row['notice_days'], $row['last_working_day']);
 
                 return self::createCase($e->ctx, (int) $e->resolveUser((string) $input['employee'], 'employee'), $type,

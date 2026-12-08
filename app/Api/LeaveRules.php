@@ -113,7 +113,8 @@ class LeaveRules
             if ($balance) {
                 $pending = (float) DB::table('leave_applications')->where('employee_id', $emp)->where('leave_type_id', $typeId)
                     ->where('status', 'pending')->when($id, fn ($q) => $q->where('id', '!=', $id))->sum('total_days');
-                $available = (float) $balance->remaining_days - $pending;
+                // the applicable policy may allow the balance to go below zero (negative leave)
+                $available = (float) $balance->remaining_days - $pending + (LeaveEngine::ready() ? LeaveEngine::negativeLimit($emp, (int) $typeId) : 0);
                 if ($available < (float) $row['total_days']) {
                     $name = (string) DB::table('leave_types')->where('id', $typeId)->value('name');
                     self::fail('type', sprintf(

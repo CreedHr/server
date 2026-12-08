@@ -144,7 +144,8 @@ class LeaveApplication extends BaseModel
         
         // Deduct the leave days
         $leaveBalance->used_days += $this->total_days;
-        $leaveBalance->remaining_days = $leaveBalance->allocated_days - $leaveBalance->used_days;
+        // same formula as LeaveBalance: carried-forward days and manual adjustments are part of the balance
+        $leaveBalance->remaining_days = ($leaveBalance->allocated_days + ($leaveBalance->carried_forward ?? 0) + ($leaveBalance->manual_adjustment ?? 0)) - $leaveBalance->used_days;
         $leaveBalance->save();
     }
 }
