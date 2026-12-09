@@ -165,7 +165,16 @@ if (! function_exists('updateSetting')) {
 if (! function_exists('isLandingPageEnabled')) {
     function isLandingPageEnabled()
     {
-        return getSetting('landingPageEnabled', true) === true || getSetting('landingPageEnabled', true) === '1';
+        // read the platform owner's saved switch directly: settings() returns nothing when the
+        // storage/installed marker is missing, which silently left the landing page always on
+        try {
+            $owner = \App\Models\User::where('type', isSaas() ? 'superadmin' : 'company')->orderBy('id')->value('id');
+            $value = $owner ? \Illuminate\Support\Facades\DB::table('settings')->where('user_id', $owner)->where('key', 'landingPageEnabled')->value('value') : null;
+        } catch (\Throwable) {
+            $value = null;
+        }
+
+        return $value === null || in_array(strtolower((string) $value), ['1', 'true', 'on', 'yes'], true);
     }
 }
 

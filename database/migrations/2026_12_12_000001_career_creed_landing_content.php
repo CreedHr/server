@@ -12,7 +12,8 @@ use Illuminate\Support\Facades\Schema;
  */
 return new class extends Migration
 {
-    private const OLD_HERO = 'Simplify HR Management Effortlessly';
+    /** hero titles of content nobody edited: the old template, and the first Career Creed draft */
+    private const OLD_HEROES = ['Simplify HR Management Effortlessly', 'HR that runs itself, built for Indian teams'];
 
     public function up(): void
     {
@@ -22,7 +23,7 @@ return new class extends Migration
         foreach (DB::table('landing_page_settings')->get() as $row) {
             $config = json_decode((string) $row->config_sections, true) ?: [];
             $hero = collect($config['sections'] ?? [])->firstWhere('key', 'hero');
-            if (($hero['title'] ?? null) !== self::OLD_HERO) {
+            if (! in_array($hero['title'] ?? null, self::OLD_HEROES, true)) {
                 continue;   // edited by the super admin: keep it
             }
             $update = ['config_sections' => json_encode(LandingDefaults::config()), 'updated_at' => now()];

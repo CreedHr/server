@@ -10,7 +10,7 @@ namespace App\Support;
  */
 class LandingDefaults
 {
-    public const HERO_TITLE = 'HR that runs itself, built for Indian teams';
+    public const HERO_TITLE = 'All-in-one HRMS';
 
     public static function config(): array
     {
@@ -19,8 +19,8 @@ class LandingDefaults
                 ['key' => 'header', 'cta_text' => 'Start free trial', 'secondary_cta' => 'Sign in',
                     'links' => [['name' => 'Product', 'href' => '#product'], ['name' => 'Features', 'href' => '#features'], ['name' => 'Pricing', 'href' => '#pricing'], ['name' => 'FAQ', 'href' => '#faq']]],
                 ['key' => 'hero', 'title' => self::HERO_TITLE,
-                    'subtitle' => 'Attendance, leave, payroll with PF / ESIC / PT / TDS, performance and assets — one platform your HR team, managers and employees actually enjoy using.',
-                    'primary_button_text' => 'Start free trial', 'secondary_button_text' => 'See how it works',
+                    'subtitle' => 'Career Creed is a modern, all-in-one HRMS designed to fit the way Indian businesses work — attendance, leave, statutory payroll, performance and assets in one place.',
+                    'primary_button_text' => 'Request a demo', 'secondary_button_text' => 'Start free trial',
                     'badge' => 'New: statutory payroll for every Indian state',
                     'stats' => [['value' => '15 min', 'label' => 'to set up a company'], ['value' => '100%', 'label' => 'India statutory ready'], ['value' => '24×7', 'label' => 'web, mobile & biometric']]],
                 ['key' => 'features', 'title' => 'Everything HR, in one calm place',
