@@ -95,6 +95,7 @@ Route::prefix('v1')->group(function () {
     Route::middleware(['auth:sanctum', 'plan.access'])->group(function () {
 
         Route::get('dashboard', [WorkspaceController::class, 'dashboard']);
+        Route::get('dashboard/insights', [\App\Http\Controllers\Api\V1\DashboardController::class, 'insights']);
         Route::get('attendance/today', [WorkspaceController::class, 'today']);
         Route::post('attendance/clock-in', [WorkspaceController::class, 'clockIn']);
         Route::post('attendance/clock-out', [WorkspaceController::class, 'clockOut']);
