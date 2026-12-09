@@ -45,6 +45,9 @@ class DashboardController extends Controller
         $out = [
             'months' => $months,
             'labels' => array_map($label, $monthKeys),
+            'monthKeys' => $monthKeys,
+            'company' => DB::table('users')->where('id', $ctx->companyId)->value('name'),
+            'generatedAt' => now()->toIso8601String(),
             'people' => count($users),
             'filters' => $this->filterOptions($ctx),
         ];
@@ -58,6 +61,8 @@ class DashboardController extends Controller
                     sum(case when status in ('holiday','weekend') then 1 else 0 end) as off, avg(nullif(total_hours, 0)) as hours")
                 ->groupByRaw('date::date')->get()->keyBy(fn ($r) => substr((string) $r->d, 0, 10));
             $days = [];
+            $dates = [];
+            $offDays = [];
             $present = [];
             $late = [];
             $hours = [];
@@ -65,13 +70,16 @@ class DashboardController extends Controller
                 $d = now()->subDays($i)->toDateString();
                 $r = $rows[$d] ?? null;
                 $days[] = date('d M', strtotime($d));
+                $dates[] = $d;
+                // a weekend / holiday for most people (or a weekend with nothing recorded) is not a working day
+                $offDays[] = $r ? (int) $r->off >= max(1, (int) $r->present) : in_array((int) date('N', strtotime($d)), [6, 7], true);
                 $working = count($users) - (int) ($r->off ?? 0);
                 $present[] = $r && $working > 0 ? round(min(100, (int) $r->present / $working * 100), 1) : null;
                 $late[] = (int) ($r->late ?? 0);
                 $hours[] = $r && $r->hours ? round((float) $r->hours, 1) : null;
             }
             $vals = array_values(array_filter($present, fn ($v) => $v !== null));
-            $out['attendance'] = ['labels' => $days, 'presentRate' => $present, 'late' => $late, 'avgHours' => $hours,
+            $out['attendance'] = ['labels' => $days, 'dates' => $dates, 'offDay' => $offDays, 'presentRate' => $present, 'late' => $late, 'avgHours' => $hours,
                 'average' => $vals ? round(array_sum($vals) / count($vals), 1) : null];
         }
 

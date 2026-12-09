@@ -30,6 +30,8 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 class PlatformController extends Controller
 {
     private const MASK = '••••••••';
+    private const IMAGE_TYPES = 'png,jpg,jpeg,webp';
+    private const UPLOAD_TYPES = ['image', 'file'];
 
     private function ctx(Request $request): ApiContext
     {
@@ -77,7 +79,7 @@ class PlatformController extends Controller
                 ],
             ],
             'brand' => [
-                'label' => 'Brand', 'description' => 'Product title, footer and theme. (Logo files are managed in the media library.)',
+                'label' => 'Brand', 'description' => 'Your logo, favicon, product title and footer. The logo and title appear in the sidebar, the browser tab and on printed documents.',
                 'tiers' => ['superadmin', 'company'], 'store' => 'settings',
                 'fields' => [
                     $this->f('titleText', 'Title text', 'text', ['rules' => 'nullable|string|max:255']),
@@ -88,9 +90,9 @@ class PlatformController extends Controller
                     $this->f('sidebarVariant', 'Sidebar variant', 'select', ['options' => ['inset', 'floating', 'minimal'], 'rules' => 'nullable|in:inset,floating,minimal']),
                     $this->f('sidebarStyle', 'Sidebar style', 'select', ['options' => ['plain', 'colored', 'gradient'], 'rules' => 'nullable|in:plain,colored,gradient']),
                     $this->f('layoutDirection', 'Layout direction', 'select', ['options' => ['left', 'right'], 'rules' => 'nullable|in:left,right']),
-                    $this->f('logoDark', 'Logo (dark) path', 'text', ['rules' => 'nullable|string']),
-                    $this->f('logoLight', 'Logo (light) path', 'text', ['rules' => 'nullable|string']),
-                    $this->f('favicon', 'Favicon path', 'text', ['rules' => 'nullable|string']),
+                    $this->f('logoLight', 'Logo for light backgrounds', 'image', ['accept' => self::IMAGE_TYPES, 'help' => 'PNG, JPG or WebP, up to 1 MB. A wide logo about 400 × 120 px looks best. Used on light pages and printed documents.']),
+                    $this->f('logoDark', 'Logo for dark backgrounds', 'image', ['accept' => self::IMAGE_TYPES, 'help' => 'Optional. A white / light version of the logo for the dark theme. Falls back to the light logo.']),
+                    $this->f('favicon', 'Favicon (browser tab icon)', 'image', ['accept' => self::IMAGE_TYPES . ',ico', 'help' => 'Square PNG or ICO, at least 64 × 64 px.']),
                 ],
             ],
             'currency' => [
@@ -180,7 +182,7 @@ class PlatformController extends Controller
                 'fields' => [
                     $this->f('metaKeywords', 'Meta keywords', 'text', ['rules' => 'nullable|string|max:255']),
                     $this->f('metaDescription', 'Meta description', 'textarea', ['rules' => 'nullable|string|max:160']),
-                    $this->f('metaImage', 'Meta image path', 'text', ['rules' => 'nullable|string']),
+                    $this->f('metaImage', 'Share image', 'image', ['accept' => self::IMAGE_TYPES, 'help' => 'Shown when the public site is shared on WhatsApp, LinkedIn etc. 1200 × 630 px works best.']),
                 ],
             ],
             'google-calendar' => [
@@ -189,7 +191,7 @@ class PlatformController extends Controller
                 'fields' => [
                     $this->f('googleCalendarEnabled', 'Enable Google Calendar sync', 'switch'),
                     $this->f('googleCalendarId', 'Calendar ID', 'text', ['rules' => 'nullable|string|max:255', 'help' => 'The calendar the events are written to (e.g. team@company.com).']),
-                    $this->f('googleCalendarJsonPath', 'Service-account JSON path', 'text', ['help' => 'Upload the JSON file below; the path is filled automatically.']),
+                    $this->f('googleCalendarJsonPath', 'Service-account key (JSON)', 'file', ['accept' => 'json', 'private' => true, 'help' => 'Download the key from Google Cloud → IAM → Service accounts → Keys, then upload it here. It is stored privately.']),
                 ],
             ],
             'referral' => [
@@ -274,6 +276,18 @@ class PlatformController extends Controller
             if ($field['type'] === 'password' && ! empty($values[$field['key']])) {
                 $values[$field['key']] = self::MASK;
             }
+            // uploads: the path is internal; the page gets a file name and (for public images) a URL
+            if (in_array($field['type'], self::UPLOAD_TYPES, true)) {
+                $path = $values[$field['key']] ?? null;
+                // seeded defaults from the old app point at files that do not exist: treat as "nothing uploaded"
+                if ($path && ! \Illuminate\Support\Facades\Storage::disk(empty($field['private']) ? 'public' : 'local')->exists((string) $path)) {
+                    $path = null;
+                }
+                $values[$field['key']] = $path ? [
+                    'name' => basename((string) $path),
+                    'url' => empty($field['private']) ? self::publicUrl((string) $path) : null,
+                ] : null;
+            }
         }
 
         return $values;
@@ -314,6 +328,10 @@ class PlatformController extends Controller
                 unset($input[$k]);
                 continue;
             }
+            if (in_array($field['type'], self::UPLOAD_TYPES, true)) {
+                unset($input[$k]);   // files go through the upload endpoint
+                continue;
+            }
             if ($field['type'] === 'switch' && array_key_exists($k, $input)) {
                 $input[$k] = filter_var($input[$k], FILTER_VALIDATE_BOOLEAN);
             }
@@ -352,6 +370,9 @@ class PlatformController extends Controller
             }
         } else {
             $owner = $this->owner($ctx);
+            if ($group === 'storage') {
+                \App\Services\StorageConfigService::clearCache();
+            }
             foreach ($input as $key => $value) {
                 $stored = is_bool($value) ? ($value ? '1' : '0') : (is_null($value) ? null : (string) $value);
                 $updated = DB::table('settings')->where('user_id', $owner)->where('key', $key)
@@ -360,6 +381,10 @@ class PlatformController extends Controller
                     DB::table('settings')->insert(['user_id' => $owner, 'key' => $key, 'value' => $stored, 'created_at' => now(), 'updated_at' => now()]);
                 }
             }
+        }
+
+        if ($group === 'brand') {
+            \Illuminate\Support\Facades\Cache::forget("branding:{$this->owner($ctx)}");
         }
 
         return response()->json([
@@ -412,21 +437,193 @@ class PlatformController extends Controller
         return response()->json(['message' => 'Application cache cleared']);
     }
 
-    /** POST /platform/settings/google-calendar — uploads the service-account JSON. */
+    /**
+     * URL for a brand image. Served by GET /public/brand-assets/{owner}/{file} so it works without the
+     * `storage:link` symlink; anything else on the public disk keeps its normal URL.
+     */
+    private static function publicUrl(string $path): string
+    {
+        if (preg_match('#^branding/(\d+)/([A-Za-z0-9._-]+)$#', $path, $m)) {
+            return url("/api/v1/public/brand-assets/{$m[1]}/{$m[2]}");
+        }
+
+        return \Illuminate\Support\Facades\Storage::disk('public')->url($path);
+    }
+
+    /** GET /public/brand-assets/{owner}/{file} — logos, favicon and share image (public by design). */
+    public function brandAsset(int $owner, string $file)
+    {
+        $path = "branding/{$owner}/{$file}";
+        $disk = \Illuminate\Support\Facades\Storage::disk('public');
+        if (! preg_match('/^[A-Za-z0-9._-]+$/', $file) || ! $disk->exists($path)) {
+            abort(404);
+        }
+        $mime = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'webp' => 'image/webp', 'ico' => 'image/x-icon'][strtolower(pathinfo($file, PATHINFO_EXTENSION))] ?? null;
+        if (! $mime) {
+            abort(404);
+        }
+
+        return response()->file($disk->path($path), ['Content-Type' => $mime, 'Cache-Control' => 'public, max-age=86400', 'X-Content-Type-Options' => 'nosniff']);
+    }
+
+    /** The upload field `$field` of settings group `$group`, if the caller may change that group. */
+    private function uploadField(ApiContext $ctx, string $group, string $field): array
+    {
+        $groups = $this->visibleGroups($ctx);
+        if (! isset($groups[$group])) {
+            throw new HttpException(403, 'You cannot change these settings.');
+        }
+        $spec = collect($groups[$group]['fields'])->firstWhere('key', $field);
+        if (! $spec || ! in_array($spec['type'], self::UPLOAD_TYPES, true) || $groups[$group]['store'] !== 'settings') {
+            throw new HttpException(404, 'That setting does not take a file.');
+        }
+
+        return $spec;
+    }
+
+    private function putSetting(int $owner, string $key, ?string $value): void
+    {
+        $updated = DB::table('settings')->where('user_id', $owner)->where('key', $key)->update(['value' => $value, 'updated_at' => now()]);
+        if (! $updated) {
+            DB::table('settings')->insert(['user_id' => $owner, 'key' => $key, 'value' => $value, 'created_at' => now(), 'updated_at' => now()]);
+        }
+    }
+
+    /**
+     * POST /platform/settings/{group}/files/{field}  (multipart "file")
+     * Logos, favicon and share image go to the public disk (they are shown on the login page and in emails);
+     * credential files (Google service-account key) go to the private disk.
+     */
+    public function uploadFile(Request $request, string $group, string $field): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        $spec = $this->uploadField($ctx, $group, $field);
+        $types = (string) ($spec['accept'] ?? self::IMAGE_TYPES);
+        $request->validate(['file' => ['required', 'file', 'max:' . ($spec['type'] === 'image' ? 1024 : 2048), 'mimes:' . $types]], [
+            'file.mimes' => 'Choose a ' . strtoupper(str_replace(',', ', ', $types)) . ' file.',
+            'file.max' => $spec['type'] === 'image' ? 'The image must be 1 MB or smaller.' : 'The file must be 2 MB or smaller.',
+        ]);
+        $file = $request->file('file');
+        if ($spec['type'] === 'image' && $file->getClientOriginalExtension() !== 'ico' && ! @getimagesize($file->getRealPath())) {
+            throw ValidationException::withMessages(['file' => 'That file is not a readable image.']);
+        }
+        if ($field === 'googleCalendarJsonPath') {
+            $json = json_decode((string) file_get_contents($file->getRealPath()), true);
+            if (($json['type'] ?? null) !== 'service_account' || empty($json['client_email']) || empty($json['private_key'])) {
+                throw ValidationException::withMessages(['file' => 'This is not a Google service-account key (it needs type "service_account", client_email and private_key).']);
+            }
+        }
+        $owner = $this->owner($ctx);
+        $disk = ! empty($spec['private']) ? 'local' : 'public';
+        $old = DB::table('settings')->where('user_id', $owner)->where('key', $field)->value('value');
+        $ext = strtolower($file->getClientOriginalExtension() ?: $file->extension());
+        $path = $file->storeAs(! empty($spec['private']) ? "settings/{$owner}" : "branding/{$owner}", $field . '-' . now()->format('YmdHis') . '.' . $ext, $disk);
+        $this->putSetting($owner, $field, $path);
+        if ($old && $old !== $path) {
+            foreach (['public', 'local'] as $d) {
+                \Illuminate\Support\Facades\Storage::disk($d)->delete($old);
+            }
+        }
+        \Illuminate\Support\Facades\Cache::forget("branding:{$owner}");
+        \App\Api\AuditLog::record('update', 'settings', null, "{$spec['label']} uploaded", [], $ctx->user, $ctx->companyId);
+
+        return response()->json(['message' => "{$spec['label']} uploaded", 'value' => ['name' => basename($path), 'url' => $disk === 'public' ? self::publicUrl($path) : null]]);
+    }
+
+    /** DELETE /platform/settings/{group}/files/{field} */
+    public function removeFile(Request $request, string $group, string $field): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        $spec = $this->uploadField($ctx, $group, $field);
+        $owner = $this->owner($ctx);
+        $old = DB::table('settings')->where('user_id', $owner)->where('key', $field)->value('value');
+        if ($old) {
+            foreach (['public', 'local'] as $d) {
+                \Illuminate\Support\Facades\Storage::disk($d)->delete($old);
+            }
+        }
+        $this->putSetting($owner, $field, null);
+        \Illuminate\Support\Facades\Cache::forget("branding:{$owner}");
+
+        return response()->json(['message' => "{$spec['label']} removed"]);
+    }
+
+    /** Kept for older clients: the Google key upload is now POST /platform/settings/google-calendar/files/googleCalendarJsonPath. */
     public function uploadGoogleCalendar(Request $request): JsonResponse
+    {
+        return $this->uploadFile($request, 'google-calendar', 'googleCalendarJsonPath');
+    }
+
+    /** Brand values of one owner (company or super admin), with public URLs. */
+    public static function brandOf(int $owner): array
+    {
+        return \Illuminate\Support\Facades\Cache::remember("branding:{$owner}", 600, function () use ($owner) {
+            $s = DB::table('settings')->where('user_id', $owner)->whereIn('key', ['titleText', 'footerText', 'logoLight', 'logoDark', 'favicon'])->pluck('value', 'key');
+            $url = fn (?string $p) => $p && \Illuminate\Support\Facades\Storage::disk('public')->exists($p) ? self::publicUrl($p) : null;
+
+            return ['title' => $s['titleText'] ?? null, 'footer' => $s['footerText'] ?? null,
+                'logoLight' => $url($s['logoLight'] ?? null), 'logoDark' => $url($s['logoDark'] ?? null), 'favicon' => $url($s['favicon'] ?? null)];
+        });
+    }
+
+    private static function platformOwner(): ?int
+    {
+        return DB::table('users')->where('type', 'superadmin')->orderBy('id')->value('id');
+    }
+
+    /** GET /public/branding — the platform brand for the login and sign-up pages. */
+    public function publicBranding(): JsonResponse
+    {
+        $owner = self::platformOwner();
+
+        return response()->json($owner ? self::brandOf($owner) : ['title' => null, 'footer' => null, 'logoLight' => null, 'logoDark' => null, 'favicon' => null]);
+    }
+
+    /** GET /branding — the signed-in user's company brand, each empty value falling back to the platform brand. */
+    public function branding(Request $request): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        $platform = ($p = self::platformOwner()) ? self::brandOf($p) : [];
+        $own = self::brandOf($this->owner($ctx));
+        $out = [];
+        foreach (['title', 'footer', 'logoLight', 'logoDark', 'favicon'] as $k) {
+            $out[$k] = $own[$k] ?? ($platform[$k] ?? null);
+        }
+        $out['company'] = $ctx->companyId ? DB::table('users')->where('id', $ctx->companyId)->value('name') : null;
+
+        return response()->json($out);
+    }
+
+    /** POST /platform/settings/storage/test — writes, reads and deletes a small file with the saved storage settings. */
+    public function testStorage(Request $request): JsonResponse
     {
         $ctx = $this->ctx($request);
         if (! $ctx->isSuperAdmin()) {
             throw new HttpException(403, 'Super admin only.');
         }
-        $request->validate(['file' => 'required|file|mimes:json|max:2048']);
-        $path = $request->file('file')->store('google-calendar', 'public');
-        DB::table('settings')->updateOrInsert(
-            ['user_id' => $ctx->user->id, 'key' => 'googleCalendarJsonPath'],
-            ['value' => $path, 'updated_at' => now(), 'created_at' => now()]
-        );
+        \App\Services\StorageConfigService::clearCache();
+        $config = \App\Services\StorageConfigService::getStorageConfig();
+        $disk = $config['disk'] ?? 'public';
+        if ($disk === 'public') {
+            $writable = is_writable(storage_path('app'));
 
-        return response()->json(['message' => 'Google Calendar credentials uploaded.', 'path' => $path]);
+            return response()->json(['message' => $writable ? 'Local storage is in use and writable.' : 'Local storage is not writable — check folder permissions on the server.', 'ok' => $writable]);
+        }
+        $c = $config[$disk === 's3' ? 's3' : 'wasabi'];
+        if (empty($c['key']) || empty($c['secret']) || empty($c['bucket'])) {
+            throw ValidationException::withMessages(['storage_type' => 'Fill in the access key, secret key and bucket, save, then test again.']);
+        }
+        try {
+            $fs = \Illuminate\Support\Facades\Storage::build(\App\Services\DynamicStorageService::diskConfig($disk, $c, 'private'));
+            $name = 'hrms-connection-test-' . now()->format('YmdHis') . '.txt';
+            $fs->put($name, 'Connection test from ' . config('app.name'));
+            $ok = $fs->get($name) !== null;
+            $fs->delete($name);
+        } catch (\Throwable $e) {
+            throw ValidationException::withMessages(['storage_type' => 'Connection failed: ' . \Illuminate\Support\Str::limit($e->getMessage(), 300)]);
+        }
+
+        return response()->json(['message' => $ok ? "Connected to bucket \"{$c['bucket']}\": a test file was written, read and deleted." : 'The bucket answered but the test file could not be read back.', 'ok' => $ok]);
     }
 
     /** Ends an impersonation session started by "Login as company" (revokes the current token). */

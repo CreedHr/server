@@ -129,7 +129,12 @@ class DocumentCenter
             $active = 'local';
         }
 
-        return $active === 's3' ? 's3' : 'local'; // never the public disk: these are personal files
+        // never a public disk: these are personal files (private objects when a bucket is configured)
+        if (in_array($active, ['s3', 'wasabi'], true) && config("filesystems.disks.{$active}-private")) {
+            return "{$active}-private";
+        }
+
+        return $active === 's3' ? 's3' : 'local';
     }
 
     // ================================================================== employee documents

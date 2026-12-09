@@ -33,6 +33,8 @@ Route::prefix('v1')->group(function () {
     ]));
 
     Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:auth-login');
+    Route::get('public/branding', [\App\Http\Controllers\Api\V1\PlatformController::class, 'publicBranding']);
+    Route::get('public/brand-assets/{owner}/{file}', [\App\Http\Controllers\Api\V1\PlatformController::class, 'brandAsset'])->whereNumber('owner')->where('file', '[A-Za-z0-9._-]+');
     Route::post('auth/register', [AuthController::class, 'register'])->middleware('throttle:auth-register');
     Route::post('auth/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:auth-password');
     Route::post('auth/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:auth-password');
@@ -144,6 +146,10 @@ Route::prefix('v1')->group(function () {
         Route::put('platform/settings/{group}', [PlatformController::class, 'saveSettings']);
         Route::post('platform/settings/email/test', [PlatformController::class, 'testEmail']);
         Route::post('platform/settings/google-calendar', [PlatformController::class, 'uploadGoogleCalendar']);
+        Route::post('platform/settings/storage/test', [PlatformController::class, 'testStorage']);
+        Route::post('platform/settings/{group}/files/{field}', [PlatformController::class, 'uploadFile']);
+        Route::delete('platform/settings/{group}/files/{field}', [PlatformController::class, 'removeFile']);
+        Route::get('branding', [PlatformController::class, 'branding']);
         Route::post('platform/cache/clear', [PlatformController::class, 'clearCache']);
 
         // payment gateway credentials / switches (super admin)

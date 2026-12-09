@@ -111,7 +111,8 @@
 <body>
     <div class="container">
         <div class="header">
-            <div class="company-name">{{ config('app.name', 'CareerCreedHRMS') }}</div>
+            @if(!empty($companyLogo))<img src="{{ $companyLogo }}" alt="" style="max-height:48px;max-width:200px;margin-bottom:6px">@endif
+            <div class="company-name">{{ ($companyName ?? null) ?: config('app.name', 'CareerCreedHRMS') }}</div>
             <div class="payslip-title">Salary Slip for {{ $payrollEntry->payrollRun->pay_period_start->format('F Y') }}</div>
         </div>
 

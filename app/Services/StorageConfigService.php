@@ -16,17 +16,7 @@ class StorageConfigService
      */
     public static function getActiveDisk(): string
     {
-        $userId = Auth::id();
-        if (!$userId) {
-            return 'public'; // Default for unauthenticated users
-        }
-
-        $cacheKey = 'active_storage_config';
-        $config = Cache::remember($cacheKey, 300, function () use ($userId) {
-            return self::loadStorageConfigFromDB($userId);
-        });
-
-        return $config['disk'] ?? 'public';
+        return self::getStorageConfig()['disk'] ?? 'public';
     }
 
     /**
@@ -48,16 +38,17 @@ class StorageConfigService
     /**
      * Get complete storage configuration
      */
+    /**
+     * Storage is a platform setting (Settings → Storage, super admin only), so every user —
+     * company staff, employees, public uploads — uses the super admin's saved configuration.
+     * (It used to read the signed-in user's own settings, so companies always fell back to local disk.)
+     */
     public static function getStorageConfig(): array
     {
-        $userId = Auth::id();
-        if (!$userId) {
-            return self::getDefaultConfig(); // Default for unauthenticated users
-        }
+        return Cache::remember('active_storage_config', 300, function () {
+            $superAdminId = User::where('type', 'superadmin')->orderBy('id')->value('id');
 
-        $cacheKey = 'active_storage_config';
-        return Cache::remember($cacheKey, 300, function () use ($userId) {
-            return self::loadStorageConfigFromDB($userId);
+            return $superAdminId ? self::loadStorageConfigFromDB($superAdminId) : self::getDefaultConfig();
         });
     }
 
@@ -102,8 +93,7 @@ class StorageConfigService
                 ->toArray();
             // Map storage_type to correct disk name
 
-            $superAdmin = User::where('type', 'superadmin')->first();
-            $superAdminSettings = DB::table('settings')->where('user_id', $superAdmin->id)->whereIn('key', [
+            $superAdminSettings = DB::table('settings')->where('user_id', $userId)->whereIn('key', [
                 'storage_file_types',
                 'storage_max_upload_size'
             ])

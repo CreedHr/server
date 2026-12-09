@@ -20,11 +20,14 @@ class DynamicStorageService
             // Configure S3 disk if credentials exist
             if (!empty($config['s3']['key']) && !empty($config['s3']['secret'])) {
                 self::configureS3Disk($config['s3']);
+                // same bucket, private objects: employee documents, payslips, receipts
+                Config::set('filesystems.disks.s3-private', self::diskConfig('s3', $config['s3'], 'private'));
             }
 
             // Configure Wasabi disk if credentials exist
             if (!empty($config['wasabi']['key']) && !empty($config['wasabi']['secret'])) {
                 self::configureWasabiDisk($config['wasabi']);
+                Config::set('filesystems.disks.wasabi-private', self::diskConfig('wasabi', $config['wasabi'], 'private'));
             }
         } catch (\Exception $e) {
             Log::error('Failed to configure dynamic storage disks', [
@@ -71,6 +74,22 @@ class DynamicStorageService
             'use_path_style_endpoint' => false,
             'visibility' => 'public',
         ]);
+    }
+
+    /** Flysystem config for an S3-compatible bucket (Amazon S3 or Wasabi). */
+    public static function diskConfig(string $type, array $c, string $visibility = 'public'): array
+    {
+        if ($type === 'wasabi') {
+            $region = ($c['region'] ?? '') ?: 'us-east-1';
+
+            return ['driver' => 's3', 'key' => $c['key'], 'secret' => $c['secret'], 'region' => $region, 'bucket' => $c['bucket'],
+                'endpoint' => ($c['url'] ?? '') ?: ('https://s3.' . $region . '.wasabisys.com'), 'root' => $c['root'] ?? '',
+                'use_path_style_endpoint' => false, 'visibility' => $visibility, 'throw' => true];
+        }
+        $endpoint = ! empty($c['endpoint']) && ! str_contains((string) $c['endpoint'], 'amazonaws.com') ? $c['endpoint'] : null;
+
+        return ['driver' => 's3', 'key' => $c['key'], 'secret' => $c['secret'], 'region' => ($c['region'] ?? '') ?: 'us-east-1', 'bucket' => $c['bucket'],
+            'url' => ($c['url'] ?? '') ?: null, 'endpoint' => $endpoint, 'use_path_style_endpoint' => false, 'visibility' => $visibility, 'throw' => true];
     }
 
     /**

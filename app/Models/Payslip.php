@@ -69,6 +69,19 @@ class Payslip extends BaseModel
         return $prefix . $employeeCode;
     }
 
+    /** The company's light logo as a data URI for PDFs (no file-system access needed by the PDF engine). */
+    public static function logoDataUri(int $companyId): ?string
+    {
+        $path = \Illuminate\Support\Facades\DB::table('settings')->where('user_id', $companyId)->where('key', 'logoLight')->value('value');
+        if (! $path || ! \Illuminate\Support\Facades\Storage::disk('public')->exists($path)) {
+            return null;
+        }
+        $ext = strtolower(pathinfo((string) $path, PATHINFO_EXTENSION));
+        $mime = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'webp' => 'image/webp'][$ext] ?? null;
+
+        return $mime ? 'data:' . $mime . ';base64,' . base64_encode((string) \Illuminate\Support\Facades\Storage::disk('public')->get($path)) : null;
+    }
+
     /**
      * Generate PDF payslip.
      */
@@ -89,11 +102,15 @@ class Payslip extends BaseModel
             'deductions' => $payrollEntry->deductions_breakdown ?? [],
         ];
 
+        // company name + logo (Settings → Brand) on the payslip header
+        $companyId = companyId((int) $payrollEntry->employee_id) ?? 0;
+        $data['companyName'] = \Illuminate\Support\Facades\DB::table('users')->where('id', $companyId)->value('name');
+        $data['companyLogo'] = self::logoDataUri($companyId);
+
         // statutory engine entries (PF / ESIC / PT / TDS lines) use the statutory payslip
         if ((int) ($payrollEntry->engine ?? 1) === 2) {
             $data['lines'] = json_decode((string) $payrollEntry->getRawOriginal('lines'), true) ?: [];
             $data['employeeRecord'] = \Illuminate\Support\Facades\DB::table('employees')->where('user_id', $payrollEntry->employee_id)->first();
-            $data['companyName'] = \Illuminate\Support\Facades\DB::table('users')->where('id', companyId((int) $payrollEntry->employee_id) ?? 0)->value('name');
         }
         $pdf = Pdf::loadView((int) ($payrollEntry->engine ?? 1) === 2 ? 'payslips.statutory' : 'payslips.template', $data);
         

@@ -34,6 +34,7 @@
     $mask = fn ($v) => $v ? str_repeat('•', max(0, strlen((string) $v) - 4)) . substr((string) $v, -4) : '—';
 @endphp
 <div class="head">
+    @if(!empty($companyLogo))<img src="{{ $companyLogo }}" alt="" style="max-height:48px;max-width:200px;margin-bottom:6px;display:block">@endif
     <h1>{{ $companyName ?: config('app.name') }}</h1>
     <div class="muted">Payslip for {{ $payrollRun->pay_period_start->format('F Y') }}@if(($payrollRun->run_type ?? 'regular') !== 'regular') ({{ $payrollRun->run_type === 'fnf' ? 'Full & final settlement' : 'Off-cycle payment' }})@endif · {{ $payslip->payslip_number }}</div>
 </div>

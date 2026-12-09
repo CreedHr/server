@@ -1009,8 +1009,9 @@ if (! function_exists('defaultSettings')) {
             'defaultLanguage' => 'en',
             'dateFormat' => 'Y-m-d',
             'timeFormat' => 'H:i',
-            'calendarStartDay' => 'sunday',
-            'defaultTimezone' => 'UTC',
+            // India-only product: Indian defaults for new accounts (existing values are not touched)
+            'calendarStartDay' => 'monday',
+            'defaultTimezone' => 'Asia/Kolkata',
             'emailVerification' => false,
             'landingPageEnabled' => true,
 
@@ -1033,7 +1034,7 @@ if (! function_exists('defaultSettings')) {
 
             // Currency Settings
             'decimalFormat' => '2',
-            'defaultCurrency' => 'USD',
+            'defaultCurrency' => 'INR',
             'decimalSeparator' => '.',
             'thousandsSeparator' => ',',
             'floatNumber' => true,
