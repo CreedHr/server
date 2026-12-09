@@ -501,6 +501,10 @@ class WorkspaceController extends Controller
     public function paySummary(Request $request): JsonResponse
     {
         $user = $request->user();
+        // statutory payroll: the approved salary revision and the latest processed entry
+        if (\App\Api\Payroll::ready() && ($revision = \App\Api\PayrollEngine::revisionFor((int) $user->id, now()->toDateString()))) {
+            return response()->json($this->revisionPaySummary((int) $user->id, $revision));
+        }
         $salary = DB::table('employee_salaries')->where('employee_id', $user->id)
             ->where('is_active', true)->orderByDesc('id')->first();
         $entry = DB::table('payroll_entries')->where('employee_id', $user->id)->orderByDesc('id')->first();
@@ -629,6 +633,74 @@ class WorkspaceController extends Controller
                 'status' => ucfirst((string) $payslip->status),
             ] : null,
         ]);
+    }
+
+    /**
+     * Same shape as paySummary() for employees on a salary revision: earnings from the approved
+     * CTC breakdown; PF, ESIC, PT, LWF, TDS and other deductions from the latest processed payroll
+     * entry (or the structure's own deductions when payroll has not run yet).
+     */
+    private function revisionPaySummary(int $userId, object $revision): array
+    {
+        $lines = json_decode((string) $revision->breakdown, true) ?: [];
+        $entry = DB::table('payroll_entries as pe')->join('payroll_runs as r', 'r.id', '=', 'pe.payroll_run_id')
+            ->where('pe.employee_id', $userId)->where('pe.engine', 2)->where('r.run_type', 'regular')
+            ->whereNotIn('r.status', ['draft', 'cancelled'])->orderByDesc('r.pay_period_start')->first(['pe.*']);
+        $payslip = DB::table('payslips')->where('employee_id', $userId)->orderByDesc('id')->first();
+        $basic = 0.0;
+        $taxable = 0.0;
+        $perks = 0.0;
+        $earnings = [];
+        $deductions = [];
+        foreach ($lines as $l) {
+            $amount = round((float) $l['monthly'], 2);
+            if ($l['kind'] === 'deduction') {
+                $deductions[] = ['name' => $l['name'], 'amount' => $amount, 'annual' => round($amount * 12, 2)];
+                continue;
+            }
+            if (($l['code'] ?? '') === 'BASIC') {
+                $basic = $amount;
+                continue;
+            }
+            $earnings[] = ['name' => $l['name'], 'amount' => $amount, 'annual' => round($amount * 12, 2)];
+            ($l['taxable'] ?? true) ? $taxable += $amount : $perks += $amount;
+        }
+        if ($entry) {
+            $deductions = [];   // payroll has the real figures
+            foreach (['Provident Fund' => $entry->pf_employee, 'ESIC' => $entry->esic_employee, 'Professional Tax' => $entry->pt,
+                'Labour Welfare Fund' => $entry->lwf_employee, 'Income Tax (TDS)' => $entry->tds, 'Loan recovery' => $entry->loan_recovery,
+                'Other deductions' => $entry->other_deductions] as $name => $value) {
+                if ((float) $value > 0) {
+                    $deductions[] = ['name' => $name, 'amount' => round((float) $value, 2), 'annual' => round((float) $value * 12, 2)];
+                }
+            }
+        }
+        usort($earnings, fn ($a, $b) => $b['amount'] <=> $a['amount']);
+        $regular = round($basic + $taxable, 2);
+        $gross = round($regular + $perks, 2);
+        $deductionsMonthly = round(array_sum(array_column($deductions, 'amount')), 2);
+        // recurring take-home: the entry's net_pay also carries one-time bonus / arrears, which must not be annualised
+        $net = round($gross - $deductionsMonthly, 2);
+        $rows = array_merge([['name' => 'Basic', 'amount' => $basic, 'annual' => round($basic * 12, 2)]], $earnings);
+        $annualTotal = array_sum(array_column($rows, 'annual')) ?: 1;
+        $breakdown = array_map(fn ($row) => $row + ['percent' => round($row['annual'] / $annualTotal * 100, 1)], $rows);
+
+        return [
+            'currency' => 'INR',
+            'hasSalary' => $gross > 0,
+            'annualCtc' => round((float) $revision->annual_ctc, 2),
+            'effectiveFrom' => $revision->effective_from,
+            'monthly' => ['basic' => $basic, 'regular' => $regular, 'bonus' => $entry ? round((float) $entry->adjustments, 2) : 0.0, 'perks' => round($perks, 2),
+                'others' => 0.0, 'gross' => $gross, 'deductions' => $deductionsMonthly, 'net' => $net],
+            'annual' => ['gross' => round($gross * 12, 2), 'deductions' => round($deductionsMonthly * 12, 2), 'net' => round($net * 12, 2)],
+            'breakdown' => $breakdown,
+            'deductions' => $deductions,
+            'latestPayslip' => $payslip ? [
+                'id' => (string) $payslip->id, 'number' => (string) $payslip->payslip_number,
+                'period' => Carbon::parse($payslip->pay_period_start)->format('M Y'), 'from' => Carbon::parse($payslip->pay_period_start)->format('M j'),
+                'to' => Carbon::parse($payslip->pay_period_end)->format('M j'), 'status' => ucfirst((string) $payslip->status),
+            ] : null,
+        ];
     }
 
     // ------------------------------------------------------------------ plans

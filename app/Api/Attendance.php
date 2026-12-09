@@ -361,7 +361,18 @@ class Attendance
                         $token = 'dev_' . Str::random(40);
                         DB::table('attendance_devices')->where('id', $id)->update(['token_hash' => hash('sha256', $token), 'updated_at' => now()]);
 
-                        return "Device token (shown once — copy it into the device or middleware): {$token} · push to POST /api/v1/public/attendance/punch with header X-Device-Token";
+                        // the token is shown once in a copy dialog (never in the toast, where long text was cut off)
+                        return ['message' => 'New device token generated — copy it now, it is shown only once', 'data' => ['secret' => [
+                            'title' => 'Device token',
+                            'value' => $token,
+                            'note' => 'This token is shown only once and is stored scrambled. Copy it into the biometric device or its vendor software now. '
+                                . 'If it is lost, generate a new one — the old token stops working.',
+                            'fields' => [
+                                ['label' => 'Push URL (POST)', 'value' => url('/api/v1/public/attendance/punch')],
+                                ['label' => 'Header name', 'value' => 'X-Device-Token'],
+                                ['label' => 'Body (JSON)', 'value' => '{"punches":[{"employeeCode":"EMP001","time":"2026-12-09T09:30:00","direction":"in"}]}'],
+                            ],
+                        ]]];
                     }],
             ],
         ];
