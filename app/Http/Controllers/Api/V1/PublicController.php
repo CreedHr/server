@@ -94,9 +94,14 @@ class PublicController extends Controller
     /** POST /public/subscribe */
     public function subscribe(Request $request): JsonResponse
     {
-        $request->validate(['email' => 'required|email|max:255']);
+        $data = $request->validate(['email' => 'required|email|max:255']);
+        $email = strtolower(trim($data['email']));
+        // stored for the super admin (Platform Admin → Newsletter subscribers); the same answer either way
+        if (\Illuminate\Support\Facades\Schema::hasTable('newsletter_subscribers')
+            && ! DB::table('newsletter_subscribers')->where('email', $email)->exists()) {
+            DB::table('newsletter_subscribers')->insert(['email' => $email, 'source' => 'landing', 'created_at' => now(), 'updated_at' => now()]);
+        }
 
-        // There is no newsletter provider configured yet; acknowledge exactly like the old site did.
         return response()->json(['message' => 'Thank you for subscribing to our newsletter!'], 202);
     }
 

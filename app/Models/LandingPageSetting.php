@@ -30,14 +30,14 @@ class LandingPageSetting extends Model
         $settings = self::first();
 
         if (!$settings) {
-            $defaultConfig = isSaas() ? self::getSaasConfig() : self::getNonSaasConfig();
-            $companyName = config('app.name', 'CareerCreedHRMS');            
+            // Career Creed (India) content; the older generic configs below are kept for reference
+            $defaultConfig = \App\Support\LandingDefaults::config();
 
             $settings = self::create([
-                'company_name' => $companyName,
-                'contact_email' => 'support@careercreedhrms.com',
-                'contact_phone' => '+1 (555) 123-4567',
-                'contact_address' => 'San Francisco, CA',
+                'company_name' => 'Career Creed HRMS',
+                'contact_email' => '',
+                'contact_phone' => '',
+                'contact_address' => '',
                 'config_sections' => $defaultConfig
             ]);
         }

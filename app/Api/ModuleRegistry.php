@@ -1973,6 +1973,30 @@ class ModuleRegistry
                 ],
             ],
 
+            // public landing page: contact-form enquiries and newsletter sign-ups (read and delete only)
+            'enquiries' => [
+                'title' => 'Enquiries', 'table' => 'contacts', 'platform' => true, 'scope' => 'global', 'self' => null,
+                'actions' => ['read', 'delete'],
+                'fields' => [
+                    'name' => F::col('name'),
+                    'email' => F::col('email'),
+                    'subject' => F::col('subject'),
+                    'message' => F::col('message'),
+                    'received' => F::expr('t.created_at::date', 'date'),
+                ],
+                'status' => F::statusConst('New'),
+            ],
+            'subscribers' => [
+                'title' => 'Newsletter Subscribers', 'table' => 'newsletter_subscribers', 'platform' => true, 'scope' => 'global', 'self' => null,
+                'actions' => ['read', 'delete'],
+                'fields' => [
+                    'email' => F::col('email'),
+                    'source' => F::col('source'),
+                    'subscribed' => F::expr('t.created_at::date', 'date'),
+                ],
+                'status' => F::statusConst('Subscribed'),
+            ],
+
             'customPages' => [
                 'title' => 'Custom Pages', 'table' => 'landing_page_custom_pages', 'platform' => true,
                 'scope' => 'global', 'self' => null,

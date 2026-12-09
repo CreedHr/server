@@ -99,6 +99,8 @@ class PermissionMap
                 'any' => 'manage-any-assets', 'own' => 'manage-own-assets'],
             'webhooks' => ['read' => ['manage-webhook-settings'], 'create' => ['manage-webhook-settings'],
                 'update' => ['manage-webhook-settings'], 'delete' => ['manage-webhook-settings'], 'any' => null, 'own' => null],
+            'enquiries' => ['read' => ['view-landing-page', 'manage-landing-page'], 'create' => [], 'update' => [], 'delete' => ['edit-landing-page'], 'any' => null, 'own' => null],
+            'subscribers' => ['read' => ['view-landing-page', 'manage-landing-page'], 'create' => [], 'update' => [], 'delete' => ['edit-landing-page'], 'any' => null, 'own' => null],
             'customPages' => ['read' => ['view-landing-page', 'manage-landing-page'], 'create' => ['edit-landing-page'],
                 'update' => ['edit-landing-page'], 'delete' => ['edit-landing-page'], 'any' => null, 'own' => null],
             'referral' => ['read' => ['manage-referral', 'manage-users-referral'], 'create' => [], 'update' => [], 'delete' => [], 'any' => null, 'own' => null],

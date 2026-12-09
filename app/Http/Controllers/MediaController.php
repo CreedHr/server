@@ -17,6 +17,38 @@ use App\Models\Media;
 
 class MediaController extends Controller
 {
+    /**
+     * Public URL of a media file. Local files are served by GET /api/v1/public/media/{file} (works without the
+     * storage:link symlink and whatever APP_URL says); bucket files use the bucket URL of the disk they were stored on.
+     */
+    public static function fileUrl($media): string
+    {
+        $disk = $media->disk ?: 'public';
+        if (in_array($disk, ['s3', 'wasabi'], true)) {
+            try {
+                DynamicStorageService::configureDynamicDisks();
+
+                return \Illuminate\Support\Facades\Storage::disk($disk)->url('media/' . $media->file_name);
+            } catch (\Throwable) {
+                // fall through to the local route
+            }
+        }
+
+        return url('/api/v1/public/media/' . rawurlencode($media->file_name));
+    }
+
+    /** GET /public/media/{file} — a media-library file stored on the local public disk. */
+    public function publicFile(string $file)
+    {
+        $path = 'media/' . $file;
+        $disk = \Illuminate\Support\Facades\Storage::disk('public');
+        if (! preg_match('/^[A-Za-z0-9._-]+$/', $file) || ! $disk->exists($path)) {
+            abort(404);
+        }
+
+        return response()->file($disk->path($path), ['Cache-Control' => 'public, max-age=86400', 'X-Content-Type-Options' => 'nosniff']);
+    }
+
     public function index()
     {
         $user = auth()->user();
@@ -32,7 +64,7 @@ class MediaController extends Controller
 
         $media = $mediaQuery->latest()->get()->map(function ($media) {
             try {
-                $url = getImageUrlPrefix() . '/storage/media/' . $media->file_name;
+                $url = self::fileUrl($media);
                 return [
                     'id' => $media->id,
                     'name' => $media->name,
