@@ -25,7 +25,7 @@ yarn-error.log
 /storage/debugbar/
 .env
 /public/screenshots
-/config/app.php
+# /config/app.php must be deployed: it only reads values from .env (IS_SAAS, APP_NAME …)
 /config/verification.php
 /storage/installed
 .DS_Store

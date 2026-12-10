@@ -576,7 +576,10 @@ class Tenants
 
             return $q->count();
         };
-        $logo = DB::table('settings')->where('user_id', $companyId)->whereIn('key', ['logoLight', 'logoDark'])->whereNotNull('value')->where('value', '!=', '')->exists();
+        // new accounts get the template's default paths (logo/logo-*.png): only a real upload counts
+        $logo = DB::table('settings')->where('user_id', $companyId)->whereIn('key', ['logoLight', 'logoDark'])
+            ->whereNotNull('value')->whereNotIn('value', ['', 'logo/logo-light.png', 'logo/logo-dark.png'])->pluck('value')
+            ->contains(fn ($path) => \Illuminate\Support\Facades\Storage::disk('public')->exists((string) $path));
         $entity = Schema::hasTable('legal_entities')
             ? DB::table('legal_entities')->where(fn ($q) => $q->where('company_id', $companyId)->orWhereIn('created_by', $ids))->whereNotNull('pan')->where('pan', '!=', '')->exists()
             : false;
