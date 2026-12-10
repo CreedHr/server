@@ -91,14 +91,30 @@ Route::prefix('v1')->group(function () {
         Route::post('billing/checkout', [BillingController::class, 'checkout'])->middleware('throttle:billing');
         Route::post('billing/stripe/confirm', [BillingController::class, 'stripeConfirm'])->middleware('throttle:billing');
         Route::post('billing/razorpay/confirm', [BillingController::class, 'razorpayConfirm'])->middleware('throttle:billing');
+        Route::post('billing/cashfree/confirm', [BillingController::class, 'cashfreeConfirm'])->middleware('throttle:billing');
+        Route::post('billing/quote', [BillingController::class, 'quote']);
+        Route::post('billing/contact-sales', [BillingController::class, 'contactSales'])->middleware('throttle:billing');
+        Route::get('billing/invoices', [BillingController::class, 'invoices']);
+        Route::get('billing/invoices/{id}/pdf', [BillingController::class, 'invoicePdf'])->whereNumber('id');
+        Route::get('billing/usage', [BillingController::class, 'usage']);
+        Route::get('billing/profile', [BillingController::class, 'profile']);
+        Route::put('billing/profile', [BillingController::class, 'saveProfile']);
 
         Route::get('public/cookie-consent/download', [PublicController::class, 'cookieDownload']);
+
+        // tenant lifecycle: data export and account closure stay open on an expired, archived or closing account
+        Route::get('account/data', [\App\Http\Controllers\Api\V1\TenantController::class, 'show']);
+        Route::post('account/export', [\App\Http\Controllers\Api\V1\TenantController::class, 'export'])->middleware('throttle:billing');
+        Route::get('account/exports/{id}/download', [\App\Http\Controllers\Api\V1\TenantController::class, 'download'])->whereNumber('id');
+        Route::post('account/close', [\App\Http\Controllers\Api\V1\TenantController::class, 'close'])->middleware('throttle:billing');
+        Route::post('account/close/cancel', [\App\Http\Controllers\Api\V1\TenantController::class, 'cancelClose']);
     });
 
     Route::middleware(['auth:sanctum', 'plan.access'])->group(function () {
 
         Route::get('dashboard', [WorkspaceController::class, 'dashboard']);
         Route::get('dashboard/insights', [\App\Http\Controllers\Api\V1\DashboardController::class, 'insights']);
+        Route::get('setup-checklist', [\App\Http\Controllers\Api\V1\TenantController::class, 'checklist']);
         Route::get('attendance/today', [WorkspaceController::class, 'today']);
         Route::post('attendance/clock-in', [WorkspaceController::class, 'clockIn']);
         Route::post('attendance/clock-out', [WorkspaceController::class, 'clockOut']);
@@ -151,6 +167,10 @@ Route::prefix('v1')->group(function () {
         Route::post('platform/settings/{group}/files/{field}', [PlatformController::class, 'uploadFile']);
         Route::delete('platform/settings/{group}/files/{field}', [PlatformController::class, 'removeFile']);
         Route::get('branding', [PlatformController::class, 'branding']);
+        Route::get('branding/domain', [PlatformController::class, 'domain']);
+        Route::put('branding/domain', [PlatformController::class, 'saveDomain']);
+        Route::post('branding/domain/verify', [PlatformController::class, 'verifyDomain'])->middleware('throttle:billing');
+        Route::delete('branding/domain', [PlatformController::class, 'removeDomain']);
         Route::post('platform/cache/clear', [PlatformController::class, 'clearCache']);
 
         // payment gateway credentials / switches (super admin)

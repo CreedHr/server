@@ -76,13 +76,8 @@ class PlanOrder extends Model
             'processed_by' => $processedBy
         ]);
 
-        // Assign plan to user when approved
-        $expiresAt = $this->billing_cycle === 'yearly' ? now()->addYear() : now()->addMonth();
-        $this->user->update([
-            'plan_id' => $this->plan_id,
-            'plan_expire_date' => $expiresAt,
-            'plan_is_active' => 1,
-        ]);
+        // period (a renewal extends the current one), trial ended, GST invoice + email
+        \App\Api\Subscriptions::activate($this->fresh());
 
         // Create referral record if user was referred, passing billing cycle information
         \App\Http\Controllers\ReferralController::createReferralRecord($this->user->fresh(), $this->billing_cycle);

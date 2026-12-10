@@ -709,11 +709,14 @@ class WorkspaceController extends Controller
     {
         $ctx = $this->ctx($request);
         $plans = DB::table('plans')->where(fn ($w) => $w->whereNull('is_plan_enable')->orWhere('is_plan_enable', 'on'))
-            ->orderBy('price')->get()->map(fn ($p) => [
+            ->orderBy('sort_order')->orderBy('price')->get()->map(fn ($p) => [
                 'id' => $p->id,
                 'name' => $p->name,
                 'price' => (float) $p->price,
-                'yearlyPrice' => (float) ($p->yearly_price ?? 0),
+                'quarterlyPrice' => \App\Api\Subscriptions::priceFor($p, 'quarterly'),
+                'yearlyPrice' => \App\Api\Subscriptions::priceFor($p, 'yearly'),
+                'enterprise' => (bool) ($p->is_enterprise ?? false),
+                'modules' => $p->modules ? array_values(array_map(fn ($m) => \App\Api\Billing::MODULE_GROUPS[$m] ?? $m, json_decode($p->modules, true) ?: [])) : null,
                 'duration' => $p->duration,
                 'description' => $p->description,
                 'employees' => (int) $p->max_employees,

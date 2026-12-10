@@ -65,6 +65,9 @@ class Plan extends Model
         if ($cycle === 'yearly' && $this->yearly_price) {
             return $this->yearly_price;
         }
+        if ($cycle === 'quarterly') {
+            return $this->quarterly_price ?: $this->price * 3;
+        }
         
         return $this->price;
     }

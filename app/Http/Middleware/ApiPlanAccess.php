@@ -28,6 +28,7 @@ class ApiPlanAccess
             return $next($request);
         }
         $path = preg_replace('#^api/v1/?#', '', $request->path());
+
         foreach (self::OPEN as $pattern) {
             if (fnmatch($pattern, $path)) {
                 return $next($request);

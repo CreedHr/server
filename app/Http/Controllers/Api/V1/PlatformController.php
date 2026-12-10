@@ -144,6 +144,25 @@ class PlatformController extends Controller
                     $this->f('wasabi_root', 'Wasabi root folder', 'text', $wasabi + ['rules' => 'nullable|string']),
                 ],
             ],
+            'billing' => [
+                'label' => 'Billing & GST', 'description' => 'Seller details printed on every subscription invoice, GST rate and renewal rules.',
+                'tiers' => ['superadmin'], 'store' => 'settings',
+                'fields' => [
+                    $this->f('billing_legal_name', 'Legal name (seller)', 'text', ['rules' => 'nullable|string|max:255']),
+                    $this->f('billing_gstin', 'GSTIN', 'text', ['rules' => ['nullable', 'regex:' . \App\Api\Subscriptions::GSTIN_REGEX], 'help' => '15 characters, e.g. 29ABCDE1234F1Z5. Its first two digits set your state.']),
+                    $this->f('billing_pan', 'PAN', 'text', ['rules' => ['nullable', 'regex:/^[A-Z]{5}[0-9]{4}[A-Z]$/']]),
+                    $this->f('billing_address', 'Registered address', 'textarea', ['rules' => 'nullable|string|max:500']),
+                    $this->f('billing_state_code', 'State (if no GSTIN)', 'select', ['options' => collect(\App\Api\Subscriptions::STATES)->map(fn ($n, $c) => ['value' => (string) $c, 'label' => "{$n} ({$c})"])->values()->all(), 'rules' => 'nullable|string|size:2']),
+                    $this->f('billing_email', 'Billing email', 'email', ['rules' => 'nullable|email']),
+                    $this->f('billing_gst_rate', 'GST rate (%)', 'number', ['rules' => 'nullable|numeric|min:0|max:28', 'help' => 'SaaS subscriptions are normally 18%.']),
+                    $this->f('billing_sac', 'SAC code', 'text', ['rules' => 'nullable|string|max:10', 'help' => '998314 = IT infrastructure / hosting services; 997331 = software licensing.']),
+                    $this->f('billing_prices_include_gst', 'Plan prices already include GST', 'switch'),
+                    $this->f('billing_invoice_prefix', 'Invoice number prefix', 'text', ['rules' => ['nullable', 'regex:/^[A-Z0-9-]{1,8}$/'], 'help' => 'Invoices are numbered PREFIX/2026-27/00001.']),
+                    $this->f('billing_reminder_days', 'Renewal reminders (days before expiry)', 'text', ['rules' => ['nullable', 'regex:/^\d{1,2}(,\d{1,2})*$/'], 'help' => 'Comma separated, e.g. 7,3,1']),
+                    $this->f('billing_grace_days', 'Grace period after expiry (days)', 'number', ['rules' => 'nullable|integer|min:0|max:60', 'help' => 'After this the company moves to the default (free) plan.']),
+                    $this->f('tenant_deletion_grace_days', 'Days before a closed account is deleted', 'number', ['rules' => 'nullable|integer|min:1|max:365', 'help' => 'When a company closes its account (or you delete it), its data is kept read-only this long, then permanently deleted. Default 30.']),
+                ],
+            ],
             'recaptcha' => [
                 'label' => 'reCAPTCHA', 'description' => 'Google reCAPTCHA on public forms.',
                 'tiers' => ['superadmin'], 'store' => 'settings',
@@ -558,11 +577,16 @@ class PlatformController extends Controller
     public static function brandOf(int $owner): array
     {
         return \Illuminate\Support\Facades\Cache::remember("branding:{$owner}", 600, function () use ($owner) {
-            $s = DB::table('settings')->where('user_id', $owner)->whereIn('key', ['titleText', 'footerText', 'logoLight', 'logoDark', 'favicon'])->pluck('value', 'key');
+            $s = DB::table('settings')->where('user_id', $owner)->whereIn('key', ['titleText', 'footerText', 'logoLight', 'logoDark', 'favicon', 'themeColor', 'customColor'])->pluck('value', 'key');
             $url = fn (?string $p) => $p && \Illuminate\Support\Facades\Storage::disk('public')->exists($p) ? self::publicUrl($p) : null;
+            $palette = ['yellow' => '#eab308', 'blue' => '#2b9cf2', 'green' => '#10b981', 'purple' => '#8b5cf6', 'orange' => '#f97316', 'red' => '#ef4444'];
+            $theme = $s['themeColor'] ?? null;
+            // 'yellow' is the old template's seeded default for every account, not a colour anyone chose
+            $accent = $theme === 'custom' ? ($s['customColor'] ?? null) : ($theme === 'yellow' ? null : ($palette[$theme] ?? null));
 
             return ['title' => $s['titleText'] ?? null, 'footer' => $s['footerText'] ?? null,
-                'logoLight' => $url($s['logoLight'] ?? null), 'logoDark' => $url($s['logoDark'] ?? null), 'favicon' => $url($s['favicon'] ?? null)];
+                'logoLight' => $url($s['logoLight'] ?? null), 'logoDark' => $url($s['logoDark'] ?? null), 'favicon' => $url($s['favicon'] ?? null),
+                'accent' => $accent && preg_match('/^#[0-9A-Fa-f]{6}$/', $accent) ? $accent : null];
         });
     }
 
@@ -571,12 +595,112 @@ class PlatformController extends Controller
         return DB::table('users')->where('type', 'superadmin')->orderBy('id')->value('id');
     }
 
-    /** GET /public/branding — the platform brand for the login and sign-up pages. */
-    public function publicBranding(): JsonResponse
+    /**
+     * GET /public/branding?host= — the brand for the login and sign-up pages: a company's own brand when the page
+     * is opened on its verified custom domain, otherwise the platform brand.
+     */
+    public function publicBranding(Request $request): JsonResponse
     {
-        $owner = self::platformOwner();
+        $host = strtolower(trim((string) $request->query('host', '')));
+        $owner = null;
+        if ($host !== '' && \Illuminate\Support\Facades\Schema::hasTable('company_domains')) {
+            $owner = DB::table('company_domains')->where('domain', $host)->whereNotNull('verified_at')->value('company_id');
+        }
+        $platform = ($p = self::platformOwner()) ? self::brandOf($p) : ['title' => null, 'footer' => null, 'logoLight' => null, 'logoDark' => null, 'favicon' => null, 'accent' => null];
+        if (! $owner) {
+            return response()->json($platform);
+        }
+        $own = self::brandOf((int) $owner);
+        $out = [];
+        foreach ($platform as $k => $v) {
+            $out[$k] = $own[$k] ?? $v;
+        }
+        $out['company'] = DB::table('users')->where('id', $owner)->value('name');
 
-        return response()->json($owner ? self::brandOf($owner) : ['title' => null, 'footer' => null, 'logoLight' => null, 'logoDark' => null, 'favicon' => null]);
+        return response()->json($out);
+    }
+
+    // ------------------------------------------------------------------ custom domains (client branding)
+
+    private function domainOwner(ApiContext $ctx): int
+    {
+        if (! $ctx->companyId || $ctx->isSuperAdmin() || $ctx->isEmployee() || ($ctx->isStaff() && ! $ctx->can('manage-brand-settings'))) {
+            throw new HttpException(403, 'Only the company administrator can set a custom domain.');
+        }
+
+        return (int) $ctx->companyId;
+    }
+
+    private function domainPayload(?object $d): array
+    {
+        return ['domain' => $d ? [
+            'name' => $d->domain, 'verified' => (bool) $d->verified_at, 'verifiedAt' => $d->verified_at,
+            'txtName' => '_careercreed.' . $d->domain, 'txtValue' => 'careercreed-verify=' . $d->verify_token,
+            'cname' => parse_url((string) (env('FRONTEND_URL') ?: config('app.url')), PHP_URL_HOST),
+        ] : null];
+    }
+
+    /** GET /branding/domain */
+    public function domain(Request $request): JsonResponse
+    {
+        $owner = $this->domainOwner($this->ctx($request));
+
+        return response()->json($this->domainPayload(DB::table('company_domains')->where('company_id', $owner)->first()));
+    }
+
+    /** PUT /branding/domain { domain } — sets (or changes) the domain; it must be verified again. */
+    public function saveDomain(Request $request): JsonResponse
+    {
+        $owner = $this->domainOwner($this->ctx($request));
+        $domain = strtolower(trim((string) $request->input('domain'), " \t\n./"));
+        $domain = preg_replace('#^https?://#', '', $domain);
+        if (! preg_match('/^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/', $domain)) {
+            throw ValidationException::withMessages(['domain' => 'Enter a domain like hr.yourcompany.in (no http://).']);
+        }
+        $platformHost = parse_url((string) (env('FRONTEND_URL') ?: config('app.url')), PHP_URL_HOST);
+        if ($platformHost && ($domain === $platformHost || str_ends_with($domain, '.' . $platformHost))) {
+            throw ValidationException::withMessages(['domain' => 'Use a domain your company owns.']);
+        }
+        if (DB::table('company_domains')->where('domain', $domain)->where('company_id', '!=', $owner)->exists()) {
+            throw ValidationException::withMessages(['domain' => 'This domain is already used by another company.']);
+        }
+        $existing = DB::table('company_domains')->where('company_id', $owner)->first();
+        if (! $existing || $existing->domain !== $domain) {
+            DB::table('company_domains')->updateOrInsert(['company_id' => $owner], [
+                'domain' => $domain, 'verify_token' => \Illuminate\Support\Str::random(32), 'verified_at' => null, 'updated_at' => now(), 'created_at' => now(),
+            ]);
+        }
+        \App\Api\AuditLog::record('update', 'settings', null, "Custom domain set to {$domain}", [], $request->user(), $owner);
+
+        return response()->json(['message' => 'Domain saved. Add the DNS records shown, then click Verify.'] + $this->domainPayload(DB::table('company_domains')->where('company_id', $owner)->first()));
+    }
+
+    /** POST /branding/domain/verify — looks for the TXT record. */
+    public function verifyDomain(Request $request): JsonResponse
+    {
+        $owner = $this->domainOwner($this->ctx($request));
+        $d = DB::table('company_domains')->where('company_id', $owner)->first();
+        if (! $d) {
+            throw ValidationException::withMessages(['domain' => 'Save a domain first.']);
+        }
+        $expected = 'careercreed-verify=' . $d->verify_token;
+        $records = @dns_get_record('_careercreed.' . $d->domain, DNS_TXT) ?: [];
+        $found = collect($records)->contains(fn ($r) => trim((string) ($r['txt'] ?? ''), '"') === $expected);
+        if (! $found) {
+            throw ValidationException::withMessages(['domain' => 'The TXT record was not found yet. DNS changes can take up to an hour — try again later.']);
+        }
+        DB::table('company_domains')->where('id', $d->id)->update(['verified_at' => now(), 'updated_at' => now()]);
+
+        return response()->json(['message' => "{$d->domain} is verified."] + $this->domainPayload(DB::table('company_domains')->find($d->id)));
+    }
+
+    /** DELETE /branding/domain */
+    public function removeDomain(Request $request): JsonResponse
+    {
+        $owner = $this->domainOwner($this->ctx($request));
+        DB::table('company_domains')->where('company_id', $owner)->delete();
+
+        return response()->json(['message' => 'Custom domain removed']);
     }
 
     /** GET /branding — the signed-in user's company brand, each empty value falling back to the platform brand. */
@@ -586,7 +710,7 @@ class PlatformController extends Controller
         $platform = ($p = self::platformOwner()) ? self::brandOf($p) : [];
         $own = self::brandOf($this->owner($ctx));
         $out = [];
-        foreach (['title', 'footer', 'logoLight', 'logoDark', 'favicon'] as $k) {
+        foreach (['title', 'footer', 'logoLight', 'logoDark', 'favicon', 'accent'] as $k) {
             $out[$k] = $own[$k] ?? ($platform[$k] ?? null);
         }
         $out['company'] = $ctx->companyId ? DB::table('users')->where('id', $ctx->companyId)->value('name') : null;

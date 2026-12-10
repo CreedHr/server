@@ -60,6 +60,12 @@ class AuthController extends Controller
             AuditLog::record('login_failed', 'auth', $user->id, 'Sign-in refused: account not active', [], $user, $companyId);
             throw ValidationException::withMessages(['email' => 'This account is not active. Contact your administrator.']);
         }
+        // tenant lifecycle: a suspended / archived / closing company account limits who can sign in
+        if ($companyId && \App\Api\Tenants::ready()
+            && ($blocked = \App\Api\Tenants::block(\Illuminate\Support\Facades\DB::table('users')->find($companyId), $user))) {
+            AuditLog::record('login_failed', 'auth', $user->id, 'Sign-in refused: ' . $blocked[1], [], $user, $companyId);
+            throw ValidationException::withMessages(['email' => $blocked[1]]);
+        }
         if ($user->type !== 'superadmin' && $user->type !== 'company' && (int) ($user->is_enable_login ?? 1) === 0) {
             AuditLog::record('login_failed', 'auth', $user->id, 'Sign-in refused: login disabled', [], $user, $companyId);
             throw ValidationException::withMessages(['email' => 'Login is disabled for this account.']);
@@ -88,7 +94,11 @@ class AuthController extends Controller
     public function register(Request $request): JsonResponse
     {
         if (! isSaas()) {
-            abort(404);
+            // self-service sign-up only exists in SaaS mode (IS_SAAS=true in .env, then config:clear)
+            return response()->json([
+                'message' => 'Company sign-up is not available on this server. Contact the administrator.',
+                'code' => 'registration_unavailable',
+            ], 404);
         }
         $enabled = DB::table('settings')->where('user_id', 1)->where('key', 'enableRegistration')->value('value');
         if (in_array($enabled, ['0', 'off', 'false'], true)) {
@@ -114,9 +124,21 @@ class AuthController extends Controller
         }
 
         $companyName = trim((string) ($data['company'] ?? $data['name']));
-        $plan = ! empty($data['plan'])
-            ? DB::table('plans')->whereRaw('lower(name) = lower(?)', [$data['plan']])->first()
-            : DB::table('plans')->where('is_default', true)->orderBy('price')->first();
+        // ?plan= from the landing page may be the plan id or its name
+        $chosen = ! empty($data['plan'])
+            ? DB::table('plans')->where('is_plan_enable', 'on')->where(fn ($q) => ctype_digit((string) $data['plan'])
+                ? $q->where('id', (int) $data['plan'])
+                : $q->whereRaw('lower(name) = lower(?)', [$data['plan']]))->first()
+            : null;
+        $default = DB::table('plans')->where('is_default', true)->orderBy('price')->first();
+        $plan = $chosen ?? $default;
+        $trial = $plan && (float) $plan->price > 0 && in_array($plan->is_trial, ['on', '1', 1, true], true) && (int) $plan->trial_day > 0;
+        // a paid plan without a trial is never given away at sign-up: start on the default plan, go to checkout
+        $checkoutPlan = null;
+        if ($plan && (float) $plan->price > 0 && ! $trial) {
+            $checkoutPlan = (int) $plan->id;
+            $plan = $default && (float) $default->price <= 0 ? $default : null;
+        }
 
         $user = new User();
         $user->name = $companyName;
@@ -135,10 +157,15 @@ class AuthController extends Controller
         if ($plan) {
             $user->plan_id = $plan->id;
             $user->plan_is_active = 1;
-            // free plans do not expire (QA M1-B5)
-            $user->plan_expire_date = (float) $plan->price > 0
-                ? ($plan->duration === 'yearly' ? now()->addYear() : now()->addMonth())
-                : null;
+            $user->plan_expire_date = null;   // free plans do not expire (QA M1-B5); trials end at trial_expire_date
+            if ($trial) {
+                $user->is_trial = 'on';
+                $user->trial_day = (int) $plan->trial_day;
+                $user->trial_expire_date = now()->addDays((int) $plan->trial_day)->toDateString();
+            }
+        }
+        if ($checkoutPlan) {
+            $user->requested_plan = $checkoutPlan;
         }
         $user->save();
 
@@ -157,7 +184,7 @@ class AuthController extends Controller
         $token = $user->createToken('spa')->plainTextToken;
         DB::table('users')->where('id', $user->id)->update(['last_login_at' => now()]);
 
-        return response()->json(['token' => $token] + self::payloadFor($user->fresh()), 201);
+        return response()->json(['token' => $token, 'checkoutPlan' => $checkoutPlan] + self::payloadFor($user->fresh()), 201);
     }
 
     /** GET /api/v1/auth/me */
@@ -417,6 +444,8 @@ class AuthController extends Controller
                 'plan' => $plan?->name,
                 'planExpires' => $company->plan_expire_date,
                 'planExpired' => self::planExpired($company),
+                'state' => \App\Api\Tenants::state($company),
+                'deletionDueAt' => $company->deletion_due_at ?? null,
                 'people' => DB::table('employees')->whereIn('created_by', $ctx->companyUserIds)->count(),
             ] : null,
             'app' => [

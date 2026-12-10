@@ -23,6 +23,14 @@ class CheckPlanAccess
 
         $wantsJson = $request->expectsJson() || $request->is('api/*');
 
+        // tenant lifecycle: suspended / archived / scheduled-for-deletion company accounts
+        // (App\Api\Tenants) — archived and closing accounts are read-only for the owner only
+        if ($request->is('api/*') && \App\Api\Tenants::ready()
+            && ($companyId = \App\Api\Tenants::companyOf($user))
+            && ($blocked = \App\Api\Tenants::block(\Illuminate\Support\Facades\DB::table('users')->find($companyId), $user, $request->method()))) {
+            return response()->json(['message' => $blocked[1], 'code' => $blocked[0]], 423);
+        }
+
         // Only company users need plan checks
         if ($user->type !== 'company') {
             $company = User::find($user->created_by);

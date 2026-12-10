@@ -24,6 +24,7 @@ class PermissionMap
         'payroll' => 'payslips',
         'subscriptionPlans' => 'plans',
         'companies' => 'companies',
+        'tenantEvents' => 'companies',
         'travel' => 'trips',
         // employee profile sections and job history follow the employee master's permissions
         'employeeFamily' => 'employees',
@@ -99,6 +100,7 @@ class PermissionMap
                 'any' => 'manage-any-assets', 'own' => 'manage-own-assets'],
             'webhooks' => ['read' => ['manage-webhook-settings'], 'create' => ['manage-webhook-settings'],
                 'update' => ['manage-webhook-settings'], 'delete' => ['manage-webhook-settings'], 'any' => null, 'own' => null],
+            'invoices' => ['read' => ['manage-plans', 'view-plans', 'manage-plan-orders'], 'create' => [], 'update' => [], 'delete' => [], 'any' => null, 'own' => null],
             'enquiries' => ['read' => ['view-landing-page', 'manage-landing-page'], 'create' => [], 'update' => [], 'delete' => ['edit-landing-page'], 'any' => null, 'own' => null],
             'subscribers' => ['read' => ['view-landing-page', 'manage-landing-page'], 'create' => [], 'update' => [], 'delete' => ['edit-landing-page'], 'any' => null, 'own' => null],
             'customPages' => ['read' => ['view-landing-page', 'manage-landing-page'], 'create' => ['edit-landing-page'],

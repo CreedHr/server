@@ -1449,6 +1449,15 @@ class ModuleRegistry
                     'loginEnabled' => F::expr("case when t.status = 'active' then 'Yes' else 'No' end"),
                     'referralCode' => F::col('referral_code'),
                     'trial' => F::expr("case when t.is_trial = 'on' then 'Yes, until ' || coalesce(t.trial_expire_date::text, '—') else 'No' end"),
+                    // tenant lifecycle & usage (Tenants)
+                    'state' => F::expr("case coalesce(t.tenant_state, 'active') when 'active' then 'Active' when 'suspended' then 'Suspended' when 'archived' then 'Archived' when 'closing' then 'Deletion scheduled' else 'Deleted' end"),
+                    'stateReason' => F::col('tenant_state_reason'),
+                    'deletionDue' => F::expr('t.deletion_due_at::date', 'date'),
+                    'lastActivity' => F::expr('(select max(x.last_login_at) from users x where x.id = t.id or x.created_by = t.id)::date', 'date'),
+                    'activeUsers30d' => F::expr("(select count(*) from users x where (x.id = t.id or x.created_by = t.id) and x.last_login_at >= now() - interval '30 days')", 'int'),
+                    'storageMb' => F::expr('round(coalesce((select sum(m.size) from media m where m.created_by in (select x.id from users x where x.id = t.id or x.created_by = t.id)), 0) / 1048576.0, 1)', 'number'),
+                    'extraModules' => F::expr("(select string_agg(v, ', ') from json_array_elements_text(coalesce(t.feature_overrides::json -> 'on', '[]'::json)) v)"),
+                    'disabledModules' => F::expr("(select string_agg(v, ', ') from json_array_elements_text(coalesce(t.feature_overrides::json -> 'off', '[]'::json)) v)"),
                 ],
                 'status' => F::statusCol('status', ['active', 'inactive']),
                 'form' => [
@@ -1541,13 +1550,17 @@ class ModuleRegistry
                         DB::table('users')->where('id', $id)->update($row);
                     }
                 },
-                'delete' => $userDelete,
+                // a company is never hard-deleted in one click: Delete schedules it (grace period), the
+                // daily tenants:maintain job then purges all of its data (Tenants::purge)
+                'delete' => function (int $id, ModuleEngine $e): void {
+                    Tenants::scheduleDeletion($id, 'Deleted from the Companies list', $e->ctx->user);
+                },
                 'rowActions' => [
                     // client confidentiality: only with the client's support access grant (SupportAccess)
                     'loginAs' => [
                         'label' => 'Open support session', 'icon' => 'log-in',
                         'confirm' => 'Open a support session in this client account? Sensitive data stays masked and every action is shown in the client audit log.',
-                        'visible' => fn (array $row) => $row['status'] === 'Active' && ! empty($row['supportAccess']),
+                        'visible' => fn (array $row) => $row['status'] === 'Active' && ($row['state'] ?? 'Active') === 'Active' && ! empty($row['supportAccess']),
                         'handle' => function (int $id, array $input, ModuleEngine $e) {
                             $session = SupportAccess::openSession($e->ctx, $id);
 
@@ -1562,18 +1575,21 @@ class ModuleRegistry
                         'label' => 'Upgrade plan', 'icon' => 'arrow-up-circle',
                         'fields' => [
                             F::field('plan', 'Plan', 'select', ['required' => true, 'options' => $planNames]),
-                            F::field('billing', 'Billing cycle', 'select', ['required' => true, 'options' => ['Monthly', 'Yearly'], 'default' => 'Monthly']),
+                            F::field('billing', 'Billing cycle', 'select', ['required' => true, 'options' => ['Monthly', 'Quarterly', 'Yearly'], 'default' => 'Monthly']),
                         ],
+                        'visible' => fn (array $row) => ! in_array($row['state'] ?? 'Active', ['Deleted', 'Deletion scheduled'], true),
                         'handle' => function (int $id, array $input) {
                             $plan = \App\Models\Plan::whereRaw('lower(name) = lower(?)', [(string) $input['plan']])->first();
                             if (! $plan) {
                                 throw ValidationException::withMessages(['plan' => 'Choose an existing plan.']);
                             }
-                            $yearly = F::normalize((string) ($input['billing'] ?? '')) === 'yearly';
-                            $price = $yearly ? (float) ($plan->yearly_price ?? 0) : (float) $plan->price;
+                            $cycle = F::normalize((string) ($input['billing'] ?? ''));
+                            $cycle = in_array($cycle, ['quarterly', 'yearly'], true) ? $cycle : 'monthly';
+                            $yearly = $cycle === 'yearly';
+                            $price = (float) Subscriptions::priceFor($plan, $cycle);
                             \App\Models\PlanOrder::create([
                                 'user_id' => $id, 'plan_id' => $plan->id,
-                                'billing_cycle' => $yearly ? 'yearly' : 'monthly',
+                                'billing_cycle' => $cycle,
                                 'original_price' => $price, 'discount_amount' => 0, 'final_price' => $price,
                                 'payment_method' => 'admin_upgrade', 'status' => 'approved',
                                 'ordered_at' => now(), 'processed_at' => now(), 'processed_by' => auth()->id(),
@@ -1581,10 +1597,10 @@ class ModuleRegistry
                             ]);
                             DB::table('users')->where('id', $id)->update([
                                 'plan_id' => $plan->id, 'plan_is_active' => 1,
-                                'plan_expire_date' => $yearly ? now()->addYear() : now()->addMonth(), 'updated_at' => now(),
+                                'plan_expire_date' => $yearly ? now()->addYear() : ($cycle === 'quarterly' ? now()->addMonths(3) : now()->addMonth()), 'updated_at' => now(),
                             ]);
 
-                            return "Plan changed to {$plan->name} (" . ($yearly ? 'yearly' : 'monthly') . ')';
+                            return "Plan changed to {$plan->name} ({$cycle})";
                         },
                     ],
                     'resetPassword' => [
@@ -1609,7 +1625,124 @@ class ModuleRegistry
                             return $status === 'active' ? 'Login enabled' : 'Login disabled';
                         },
                     ],
+
+                    // ---- tenant lifecycle (Tenants)
+                    'suspend' => [
+                        'label' => 'Suspend company', 'icon' => 'pause-circle',
+                        'fields' => [F::field('reason', 'Reason', 'textarea', ['required' => true, 'help' => 'Emailed to the company owner and kept in the lifecycle log. Everyone in the company is signed out.'])],
+                        'visible' => fn (array $row) => in_array($row['state'] ?? 'Active', ['Active', 'Archived'], true),
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            Tenants::suspend($id, (string) ($input['reason'] ?? ''), $e->ctx->user);
+
+                            return 'Company suspended. Its users were signed out.';
+                        },
+                    ],
+                    'archive' => [
+                        'label' => 'Archive (read-only)', 'icon' => 'archive',
+                        'fields' => [F::field('reason', 'Reason', 'textarea', ['help' => 'Only the owner can sign in, read-only, e.g. to export data.'])],
+                        'visible' => fn (array $row) => in_array($row['state'] ?? 'Active', ['Active', 'Suspended'], true),
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            Tenants::archive($id, $input['reason'] ?? null, $e->ctx->user);
+
+                            return 'Company archived (read-only for the owner).';
+                        },
+                    ],
+                    'reactivate' => [
+                        'label' => 'Reactivate', 'icon' => 'play-circle', 'confirm' => 'Make this company active again?',
+                        'visible' => fn (array $row) => in_array($row['state'] ?? 'Active', ['Suspended', 'Archived'], true),
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            Tenants::reactivate($id, $e->ctx->user);
+
+                            return 'Company reactivated.';
+                        },
+                    ],
+                    'scheduleDeletion' => [
+                        'label' => 'Schedule deletion', 'icon' => 'trash-2',
+                        'fields' => [
+                            F::field('confirm', 'Type the company name to confirm', 'text', ['required' => true]),
+                            F::field('days', 'Delete after (days)', 'number', ['required' => true, 'default' => Tenants::graceDays(), 'help' => 'Until then only the owner can sign in, read-only, to export data. You can cancel any time before.']),
+                            F::field('reason', 'Reason', 'textarea'),
+                        ],
+                        'visible' => fn (array $row) => in_array($row['state'] ?? 'Active', ['Active', 'Suspended', 'Archived'], true),
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $name = (string) DB::table('users')->where('id', $id)->value('name');
+                            if (mb_strtolower(trim((string) ($input['confirm'] ?? ''))) !== mb_strtolower(trim($name))) {
+                                throw ValidationException::withMessages(['confirm' => "Type \"{$name}\" to confirm."]);
+                            }
+                            $days = (int) ($input['days'] ?? 0);
+                            if ($days < 0 || $days > 365) {
+                                throw ValidationException::withMessages(['days' => 'Choose between 0 and 365 days.']);
+                            }
+                            $due = Tenants::scheduleDeletion($id, $input['reason'] ?? null, $e->ctx->user, $days);
+
+                            return 'Deletion scheduled for ' . $due->format('d M Y') . '.';
+                        },
+                    ],
+                    'cancelDeletion' => [
+                        'label' => 'Cancel deletion', 'icon' => 'rotate-ccw', 'confirm' => 'Cancel the scheduled deletion and make the company active again?',
+                        'visible' => fn (array $row) => ($row['state'] ?? '') === 'Deletion scheduled',
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            Tenants::cancelDeletion($id, $e->ctx->user);
+
+                            return 'Deletion cancelled. The company is active again.';
+                        },
+                    ],
+                    'deleteNow' => [
+                        'label' => 'Delete all data now', 'icon' => 'alert-triangle',
+                        'fields' => [F::field('confirm', 'Type the company name to confirm', 'text', ['required' => true, 'help' => 'Permanently deletes every employee, record and setting of this company. This cannot be undone. Invoices and payment orders are kept for tax records.'])],
+                        'visible' => fn (array $row) => ($row['state'] ?? '') === 'Deletion scheduled',
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $name = (string) DB::table('users')->where('id', $id)->value('name');
+                            if (mb_strtolower(trim((string) ($input['confirm'] ?? ''))) !== mb_strtolower(trim($name))) {
+                                throw ValidationException::withMessages(['confirm' => "Type \"{$name}\" to confirm."]);
+                            }
+                            $r = Tenants::purge($id, $e->ctx->user);
+
+                            return "Company data deleted: {$r['rows']} records in {$r['tables']} tables" . ($r['failed'] ? ' (not deleted: ' . implode(', ', $r['failed']) . ')' : '') . '.';
+                        },
+                    ],
+                    'exportData' => [
+                        'label' => 'Export company data', 'icon' => 'download',
+                        'confirm' => 'Build a zip of all this company\'s data (one CSV per table)? This is recorded in the lifecycle log.',
+                        'visible' => fn (array $row) => ($row['state'] ?? 'Active') !== 'Deleted',
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $x = Tenants::export($id, $e->ctx->user);
+
+                            return ['message' => "Export ready: {$x->tables} tables, {$x->rows} records.", 'data' => [
+                                'download' => "/account/exports/{$x->id}/download", 'fileName' => "company-{$id}-data-export.zip",
+                            ]];
+                        },
+                    ],
+                    'features' => [
+                        'label' => 'Module switches', 'icon' => 'toggle-right',
+                        'fields' => [
+                            F::field('on', 'Also give (beyond the plan)', 'multiselect', ['options' => array_values(Billing::MODULE_GROUPS), 'help' => 'Module groups this company gets even if its plan does not include them.']),
+                            F::field('off', 'Switch off', 'multiselect', ['options' => array_values(array_diff_key(Billing::MODULE_GROUPS, ['core' => 1])), 'help' => 'Module groups hidden for this company even if its plan includes them. Leave both empty to follow the plan.']),
+                        ],
+                        'visible' => fn (array $row) => ! in_array($row['state'] ?? 'Active', ['Deleted'], true),
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $list = fn ($v) => array_values(array_filter(is_array($v) ? $v : preg_split('/\s*,\s*/', (string) $v)));
+                            $r = Tenants::setOverrides($id, $list($input['on'] ?? []), $list($input['off'] ?? []), $e->ctx->user);
+
+                            return ($r['on'] || $r['off']) ? 'Module switches saved.' : 'Switches cleared: the company follows its plan.';
+                        },
+                    ],
                 ],
+            ],
+
+            // lifecycle log of every company (survives deletion) — super admin only
+            'tenantEvents' => [
+                'title' => 'Company lifecycle log', 'table' => 'tenant_events', 'platform' => true, 'self' => null,
+                'scope' => 'global', 'actions' => ['read'],
+                'dateFilter' => ['column' => 'created_at', 'label' => 'Date'],
+                'fields' => [
+                    'company' => F::col('company_name'),
+                    'event' => F::expr("initcap(replace(t.event, '_', ' '))"),
+                    'note' => F::col('note'),
+                    'by' => F::col('actor_name'),
+                    'at' => F::expr("to_char(t.created_at, 'YYYY-MM-DD HH24:MI')"),
+                ],
+                'status' => F::statusConst('Logged'),
             ],
 
             'subscriptionPlans' => [
@@ -1618,8 +1751,12 @@ class ModuleRegistry
                 'fields' => [
                     'name' => F::col('name'),
                     'price' => F::num('price'),
+                    'quarterlyPrice' => F::num('quarterly_price'),
                     'yearlyPrice' => F::num('yearly_price'),
-                    'duration' => F::enum('duration', ['monthly', 'yearly']),
+                    'duration' => F::enum('duration', ['monthly', 'quarterly', 'yearly']),
+                    'enterprise' => F::bool('is_enterprise'),
+                    'sortOrder' => F::col('sort_order', 'int'),
+                    'modules' => F::expr("coalesce((select string_agg(m, ', ') from json_array_elements_text(t.modules::json) m), 'All modules')"),
                     'employees' => F::col('max_employees', 'int'),
                     'users' => F::col('max_users', 'int'),
                     'storage' => F::num('storage_limit'),
@@ -1634,9 +1771,12 @@ class ModuleRegistry
                 'form' => [
                     F::field('name', 'Plan name', 'text', ['required' => true]),
                     F::field('description', 'Description', 'textarea'),
-                    F::field('price', 'Monthly price', 'money', ['required' => true]),
-                    F::field('yearlyPrice', 'Yearly price', 'money'),
-                    F::field('duration', 'Default duration', 'select', ['options' => ['Monthly', 'Yearly'], 'default' => 'Monthly']),
+                    F::field('price', 'Monthly price (₹)', 'money', ['required' => true]),
+                    F::field('quarterlyPrice', 'Quarterly price (₹)', 'money', ['help' => 'Empty = 3 × monthly']),
+                    F::field('yearlyPrice', 'Yearly price (₹)', 'money', ['help' => 'Empty = 12 × monthly']),
+                    F::field('duration', 'Default duration', 'select', ['options' => ['Monthly', 'Quarterly', 'Yearly'], 'default' => 'Monthly']),
+                    F::field('enterprise', 'Enterprise plan (contact sales, no online checkout)', 'switch', ['default' => 'No']),
+                    F::field('sortOrder', 'Display order', 'number', ['default' => '0']),
                     F::field('employees', 'Max employees', 'number', ['required' => true, 'help' => '0 = unlimited']),
                     F::field('users', 'Max users', 'number', ['required' => true, 'help' => '0 = unlimited']),
                     F::field('storage', 'Storage limit (GB)', 'number', ['required' => true]),
@@ -1787,6 +1927,31 @@ class ModuleRegistry
                         },
                     ],
                 ],
+            ],
+
+            // GST tax invoices raised for paid / approved plan orders (read-only; PDF from the drawer)
+            'invoices' => [
+                'title' => 'Invoices', 'table' => 'invoices', 'platform' => true, 'tenantActions' => ['read'], 'actions' => ['read'], 'self' => null,
+                'scope' => function ($q, ModuleEngine $e) {
+                    if (! $e->ctx->isSuperAdmin()) {
+                        $q->where('t.company_id', $e->ctx->companyId ?? 0);
+                    }
+                },
+                'dateFilter' => ['column' => 'invoice_date', 'label' => 'Invoice date'],
+                'fields' => [
+                    'number' => F::col('number'),
+                    'company' => F::expr("(t.buyer::json->>'name')"),
+                    'gstin' => F::expr("coalesce(t.buyer::json->>'gstin', 'Unregistered')"),
+                    'plan' => F::col('plan_name'),
+                    'cycle' => F::col('billing_cycle'),
+                    'date' => F::col('invoice_date', 'date'),
+                    'period' => F::expr("to_char(t.period_start, 'DD Mon YYYY') || coalesce(' – ' || to_char(t.period_end, 'DD Mon YYYY'), '')"),
+                    'taxable' => F::expr('t.taxable_value', 'number'),
+                    'gst' => F::expr('t.cgst + t.sgst + t.igst', 'number'),
+                    'total' => F::expr('t.total', 'number'),
+                    'paidVia' => F::col('payment_method'),
+                ],
+                'status' => F::statusConst('Paid'),
             ],
 
             'coupons' => [

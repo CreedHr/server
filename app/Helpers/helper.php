@@ -821,19 +821,19 @@ if (! function_exists('createPlanOrder')) {
     function createPlanOrder($data)
     {
         $plan = Plan::findOrFail($data['plan_id']);
-        $pricing = calculatePlanPricing($plan, $data['coupon_code'] ?? null, $data['billing_cycle'] ?? 'monthly');
-
+        // list price, checked coupon and GST (final_price = what the company is charged)
+        $quote = \App\Api\Subscriptions::quote($plan, $data['billing_cycle'] ?? 'monthly', $data['coupon_code'] ?? null, (int) $data['user_id']);
 
         return PlanOrder::create([
             'user_id' => $data['user_id'],
             'plan_id' => $plan->id,
-            'coupon_id' => $pricing['coupon_id'],
+            'coupon_id' => $quote['coupon_id'],
             'billing_cycle' => $data['billing_cycle'],
             'payment_method' => $data['payment_method'],
             'coupon_code' => $data['coupon_code'] ?? null,
-            'original_price' => $pricing['original_price'],
-            'discount_amount' => $pricing['discount_amount'],
-            'final_price' => $pricing['final_price'],
+            'original_price' => $quote['original'],
+            'discount_amount' => $quote['discount'],
+            'final_price' => $quote['final'],
             'payment_id' => $data['payment_id'],
             'status' => $data['status'] ?? 'pending',
             'ordered_at' => now(),
@@ -864,8 +864,17 @@ if (! function_exists('processPaymentSuccess')) {
         $plan = Plan::findOrFail($data['plan_id']);
         $user = User::findOrFail($data['user_id']);
 
-        $planOrder = createPlanOrder(array_merge($data, ['status' => 'approved']));
-        assignPlanToUser($user, $plan, $data['billing_cycle']);
+        // a gateway-confirmed payment completes the pending order created at checkout (or a new one)
+        $planOrder = ! empty($data['payment_id'])
+            ? PlanOrder::where('user_id', $user->id)->where('payment_id', $data['payment_id'])->where('status', 'pending')->first()
+            : null;
+        if ($planOrder) {
+            $planOrder->update(['status' => 'approved', 'processed_at' => now()]);
+        } else {
+            $planOrder = createPlanOrder(array_merge($data, ['status' => 'approved']));
+        }
+        // period (renewals extend), trial ended, GST invoice + email
+        \App\Api\Subscriptions::activate($planOrder);
 
         // Verify the plan was assigned
         $user->refresh();
@@ -895,7 +904,7 @@ if (! function_exists('validatePaymentRequest')) {
     {
         $baseRules = [
             'plan_id' => 'required|exists:plans,id',
-            'billing_cycle' => 'required|in:monthly,yearly',
+            'billing_cycle' => 'required|in:monthly,quarterly,yearly',
             'coupon_code' => 'nullable|string',
         ];
 

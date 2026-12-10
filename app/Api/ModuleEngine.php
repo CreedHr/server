@@ -75,6 +75,11 @@ class ModuleEngine
             // employee data (support works through a consented support session instead)
             return false;
         }
+        // feature-based licensing: module groups outside the company's plan (and its per-company
+        // switches, Companies → Module switches) are closed for everyone in that company
+        if ($ctx->companyId !== null && ! Billing::planAllows($ctx->companyId, $this->key)) {
+            return false;
+        }
         if ($ctx->isStaff()) {
             // HR / Manager / custom roles: the role's real permissions decide
             return $ctx->can($this->permissions()[$action] ?? []);
@@ -114,6 +119,10 @@ class ModuleEngine
     public function authorize(string $action): void
     {
         if (! $this->allows($action)) {
+            if ($this->ctx->companyId !== null && ! $this->ctx->isSuperAdmin() && empty($this->def['platform'])
+                && ! Billing::planAllows($this->ctx->companyId, $this->key)) {
+                throw new HttpException(403, "{$this->def['title']} is not included in your company's plan. Upgrade the plan to use it.");
+            }
             $verb = ['read' => 'view', 'create' => 'create', 'update' => 'edit', 'delete' => 'delete'][$action] ?? $action;
             throw new HttpException(403, "You are not allowed to {$verb} {$this->def['title']}.");
         }

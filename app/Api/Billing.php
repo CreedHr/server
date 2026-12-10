@@ -21,6 +21,7 @@ class Billing
         'training' => 'Training',
         'workplace' => 'Meetings & workplace',
         'assets' => 'Assets & documents',
+        'travel' => 'Travel & expenses',
     ];
 
     /** SPA module key → group. Modules not listed are always included (core / account). */
@@ -48,6 +49,8 @@ class Billing
         'assets' => 'assets', 'assetTypes' => 'assets', 'assetMaintenance' => 'assets', 'assetDepreciation' => 'assets',
         'assetRequests' => 'assets', 'assetDamages' => 'assets', 'assetTransfers' => 'assets', 'assetVerifications' => 'assets',
         'documents' => 'assets', 'documentCategories' => 'assets', 'documentTemplates' => 'assets',
+        'travel' => 'travel', 'expenseClaims' => 'travel', 'expenses' => 'travel', 'travelPolicies' => 'travel',
+        'expenseCategories' => 'travel', 'travelBudgets' => 'travel',
     ];
 
     public static function isFree(object $plan): bool
@@ -60,6 +63,10 @@ class Billing
     {
         if (self::isFree($plan)) {
             return null;
+        }
+
+        if ($plan->duration === 'quarterly') {
+            return now()->addMonthsNoOverflow(3);
         }
 
         return $yearly || $plan->duration === 'yearly' ? now()->addYear() : now()->addMonth();
@@ -120,7 +127,12 @@ class Billing
         if (! array_key_exists($companyId, self::$planModulesCache)) {
             $raw = DB::table('users as c')->join('plans as p', 'p.id', '=', 'c.plan_id')->where('c.id', $companyId)->value('p.modules');
             $list = $raw ? json_decode($raw, true) : null;
-            self::$planModulesCache[$companyId] = is_array($list) ? $list : null;
+            $list = is_array($list) ? $list : null;
+            // per-company switches on top of the plan (super admin → Companies → Features)
+            if (Tenants::ready()) {
+                $list = Tenants::applyOverrides($list, DB::table('users')->where('id', $companyId)->first(['id', 'feature_overrides']));
+            }
+            self::$planModulesCache[$companyId] = $list;
         }
 
         return self::$planModulesCache[$companyId];
