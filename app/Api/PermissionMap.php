@@ -154,6 +154,10 @@ class PermissionMap
         'supportAccess' => ['manage-security-settings'],
         'orgChart' => ['view-employees', 'manage-employees', 'manage-any-employees', 'manage-own-employees'],
         'analytics' => ['view-employees', 'manage-employees', 'manage-any-employees'],
+        // Reports & BI: each board checks its own module (Bi::BOARDS); the page needs one of these
+        // Data migration & implementation plan: create rights per dataset are checked again by each module
+        'migration' => ['manage-employees', 'create-employees', 'manage-any-employees'],
+        'reports' => ['view-employees', 'manage-employees', 'manage-any-employees', 'manage-payroll', 'view-payroll', 'manage-attendance', 'view-attendance', 'manage-job-postings'],
     ];
 
     /** Settings group → permission that unlocks it (old SettingsController). */

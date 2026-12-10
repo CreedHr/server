@@ -49,6 +49,8 @@ Route::prefix('v1')->group(function () {
         Route::get('pages/{slug}', [PublicController::class, 'page']);
         Route::post('contact', [PublicController::class, 'contact'])->middleware('throttle:public-form');
         Route::post('subscribe', [PublicController::class, 'subscribe'])->middleware('throttle:public-form');
+        // Power BI / Excel "From Web" data feed, authenticated by the company's feed key
+        Route::get('bi-feed/{dataset}', [\App\Http\Controllers\Api\V1\BiController::class, 'publicFeed'])->where('dataset', '[a-z]+');
         Route::get('translations/{locale}', [PublicController::class, 'translations']);
         Route::get('initial-locale', [PublicController::class, 'initialLocale']);
         // biometric devices push punches (device token in X-Device-Token)
@@ -114,6 +116,28 @@ Route::prefix('v1')->group(function () {
 
         Route::get('dashboard', [WorkspaceController::class, 'dashboard']);
         Route::get('dashboard/insights', [\App\Http\Controllers\Api\V1\DashboardController::class, 'insights']);
+        // Implementation & data migration (Section J)
+        Route::get('migration', [\App\Http\Controllers\Api\V1\MigrationController::class, 'index']);
+        Route::get('migration/templates/{dataset}', [\App\Http\Controllers\Api\V1\MigrationController::class, 'template'])->where('dataset', '[A-Za-z]+');
+        Route::post('migration/{dataset}', [\App\Http\Controllers\Api\V1\MigrationController::class, 'upload'])->where('dataset', '[A-Za-z]+')->middleware('throttle:billing');
+        Route::get('migration/batches/{id}', [\App\Http\Controllers\Api\V1\MigrationController::class, 'show'])->whereNumber('id');
+        Route::get('migration/batches/{id}/errors.csv', [\App\Http\Controllers\Api\V1\MigrationController::class, 'errors'])->whereNumber('id');
+        Route::post('migration/batches/{id}/commit', [\App\Http\Controllers\Api\V1\MigrationController::class, 'commit'])->whereNumber('id');
+        Route::post('migration/batches/{id}/rollback', [\App\Http\Controllers\Api\V1\MigrationController::class, 'rollback'])->whereNumber('id');
+        Route::post('migration/batches/{id}/reconcile', [\App\Http\Controllers\Api\V1\MigrationController::class, 'reconcile'])->whereNumber('id');
+        Route::post('migration/batches/{id}/signoff', [\App\Http\Controllers\Api\V1\MigrationController::class, 'signOff'])->whereNumber('id');
+        Route::get('implementation', [\App\Http\Controllers\Api\V1\MigrationController::class, 'plan']);
+        Route::put('implementation/{stage}', [\App\Http\Controllers\Api\V1\MigrationController::class, 'saveStage'])->where('stage', '[a-z]+');
+        Route::post('implementation/{stage}/signoff', [\App\Http\Controllers\Api\V1\MigrationController::class, 'signOffStage'])->where('stage', '[a-z]+');
+
+        // Reports & BI (Section I)
+        Route::get('bi/boards', [\App\Http\Controllers\Api\V1\BiController::class, 'boards']);
+        Route::get('bi/boards/{board}', [\App\Http\Controllers\Api\V1\BiController::class, 'board'])->where('board', '[a-z]+');
+        Route::get('bi/drill/{metric}', [\App\Http\Controllers\Api\V1\BiController::class, 'drill'])->where('metric', '[A-Za-z]+');
+        Route::put('bi/targets', [\App\Http\Controllers\Api\V1\BiController::class, 'saveTargets']);
+        Route::get('bi/feed', [\App\Http\Controllers\Api\V1\BiController::class, 'feed']);
+        Route::post('bi/feed', [\App\Http\Controllers\Api\V1\BiController::class, 'rotateFeed']);
+        Route::delete('bi/feed', [\App\Http\Controllers\Api\V1\BiController::class, 'revokeFeed']);
         Route::get('setup-checklist', [\App\Http\Controllers\Api\V1\TenantController::class, 'checklist']);
         Route::get('attendance/today', [WorkspaceController::class, 'today']);
         Route::post('attendance/clock-in', [WorkspaceController::class, 'clockIn']);

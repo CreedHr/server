@@ -58,6 +58,8 @@ class ModuleController extends Controller
             $pages['security'] = false;
             $pages['orgChart'] = false;
             $pages['analytics'] = false;
+            $pages['reports'] = false;
+            $pages['migration'] = false;
             $pages['supportAccess'] = false;
         }
         // Organization Setup dashboard: anyone (except employees) who can read one company master
