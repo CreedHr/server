@@ -196,11 +196,15 @@ class CompanyFeatures
                 ]);
             }
             self::assertPlanLimit($e, 'employees');
-            if (empty($row['employee_id'])) {
-                $row['employee_id'] = EmployeeCode::next($e->ctx, $row['branch_id'] ?? null, $row['department_id'] ?? null);
-            }
             $row['employment_type'] = 'Full time';
-            DB::table('employees')->insert($e->autofill('employees', $row + ['user_id' => $user->id]));
+            if (empty($row['employee_id'])) {
+                $row['employee_id'] = EmployeeCode::next($e->ctx, $row['branch_id'] ?? null, $row['department_id'] ?? null, [
+                    'business_unit_id' => $row['business_unit_id'] ?? null, 'employment_type' => $row['employment_type'],
+                ]);
+            }
+            $newId = (int) DB::table('employees')->insertGetId($e->autofill('employees', $row + ['user_id' => $user->id]));
+            EmployeeCode::record($e->ctx->companyId, (string) $row['employee_id'], null, 'manual', $newId); // no-op if next() recorded it
+            EmployeeCode::attach((string) $row['employee_id'], $newId);
         } elseif ($row) {
             DB::table('employees')->where('id', $existing->id)->update($row + ['updated_at' => now()]);
         }

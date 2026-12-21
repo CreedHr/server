@@ -127,8 +127,31 @@ class OrgSetup
             'code' => F::col('code', null, ['upper' => true]),
             'head' => F::user('head_id'),
             'departments' => $count('departments', 'business_unit_id'),
+            // Phase 2 #0008: map departments from the unit's own form (departments.business_unit_id)
+            'departmentList' => F::expr("(select string_agg(d.name, ', ' order by d.name) from departments d where d.business_unit_id = t.id)", null, true)
+                + ['options' => self::labels('departments')],
             'description' => F::col('description'),
-        ], ['protect' => ['departments' => 'business_unit_id']]);
+        ], [
+            'protect' => ['departments' => 'business_unit_id'],
+            'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+                self::businessUnitDepartmentIds($input, $e); // unknown names → 422 before anything is written
+
+                return $row;
+            },
+            'afterSave' => function (int $id, array $input, bool $creating, ModuleEngine $e) {
+                $ids = self::businessUnitDepartmentIds($input, $e);
+                if ($ids === null) {
+                    return; // field not sent: leave the mapping alone
+                }
+                // a department belongs to one unit: unticked ones are released, ticked ones move here
+                DB::table('departments')->where('business_unit_id', $id)->whereNotIn('id', $ids ?: [0])
+                    ->update(['business_unit_id' => null, 'updated_at' => now()]);
+                if ($ids) {
+                    DB::table('departments')->whereIn('id', $ids)->update(['business_unit_id' => $id, 'updated_at' => now()]);
+                }
+            },
+        ]);
+        $defs['businessUnits']['formConfig']['labels']['departmentList'] = 'Departments';
 
         $defs['costCentres'] = $simple('Cost Centres', 'cost_centers', [
             'name' => F::col('name'),
@@ -456,6 +479,33 @@ class OrgSetup
         }
 
         return $row;
+    }
+
+    /**
+     * Phase 2 #0008: the Business Unit form's "Departments" multiselect (comma list of names) →
+     * department ids of the caller's company. null when the field wasn't sent; 422 on unknown names.
+     *
+     * @return int[]|null
+     */
+    private static function businessUnitDepartmentIds(array $input, ModuleEngine $e): ?array
+    {
+        if (! array_key_exists('departmentList', $input)) {
+            return null;
+        }
+        $names = array_values(array_unique(array_filter(array_map('trim', explode(',', (string) $input['departmentList'])), 'strlen')));
+        if (! $names) {
+            return [];
+        }
+        $q = DB::table('departments as r');
+        $e->applyTenantScope($q, 'departments', 'r');
+        $found = $q->whereIn(DB::raw('lower(r.name)'), array_map('mb_strtolower', $names))->get(['r.id', 'r.name']);
+        $known = $found->map(fn ($d) => mb_strtolower($d->name))->all();
+        $missing = array_filter($names, fn ($n) => ! in_array(mb_strtolower($n), $known, true));
+        if ($missing) {
+            throw ValidationException::withMessages(['departmentList' => 'Unknown department: ' . implode(', ', $missing) . '.']);
+        }
+
+        return $found->pluck('id')->map(fn ($v) => (int) $v)->values()->all();
     }
 
     /** Option labels of a tenant-scoped table (optionally only active rows). */
