@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Api\ApiContext;
+use App\Api\TenantAdmin;
 use App\Api\Tenants;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\JsonResponse;
@@ -44,6 +45,7 @@ class TenantController extends Controller
             'canCancelDeletion' => $state === 'closing' && Tenants::scheduledByOwner($id),
             'graceDays' => Tenants::graceDays(),
             'exports' => $this->exports($id),
+            'retention' => TenantAdmin::retention($id),
         ]]);
     }
 
@@ -115,6 +117,73 @@ class TenantController extends Controller
         Tenants::cancelDeletion($id, $request->user());
 
         return response()->json(['message' => 'Deletion cancelled. Your account is active again.']);
+    }
+
+    /** GET /account/api-keys */
+    public function apiKeys(Request $request): JsonResponse
+    {
+        return response()->json(['data' => TenantAdmin::apiKeys($this->owner($request))]);
+    }
+
+    /** POST /account/api-keys {name, access: read|write, days?} — the key is returned once */
+    public function createApiKey(Request $request): JsonResponse
+    {
+        $this->owner($request);
+        $data = $request->validate(['name' => 'required|string|max:60', 'access' => 'required|in:read,write', 'days' => 'nullable|integer|min:1|max:730']);
+        $key = TenantAdmin::createApiKey($request->user(), $data['name'], $data['access'] === 'write', $data['days'] ?? null);
+
+        return response()->json(['message' => 'API key created. Copy it now: it is not shown again.', 'data' => $key], 201);
+    }
+
+    /** DELETE /account/api-keys/{id} */
+    public function revokeApiKey(Request $request, int $id): JsonResponse
+    {
+        TenantAdmin::revokeApiKey($this->owner($request), $id, $request->user());
+
+        return response()->json(['message' => 'API key revoked.']);
+    }
+
+    /** PUT /account/retention {auditDays, punchDays} — 0 keeps data forever, otherwise 30–3650 days */
+    public function saveRetention(Request $request): JsonResponse
+    {
+        $id = $this->owner($request);
+        $rule = ['nullable', 'integer', 'min:0', 'max:3650', fn ($attr, $v, $fail) => ($v > 0 && $v < 30) ? $fail('Keep data for at least 30 days, or 0 to keep it forever.') : null];
+        $data = $request->validate(['auditDays' => $rule, 'punchDays' => $rule]);
+        foreach (['auditDays' => 'retention_audit_days', 'punchDays' => 'retention_punch_days'] as $in => $key) {
+            if (array_key_exists($in, $data)) {
+                DB::table('settings')->updateOrInsert(['user_id' => $id, 'key' => $key], ['value' => (string) (int) ($data[$in] ?? 0), 'updated_at' => now(), 'created_at' => now()]);
+            }
+        }
+        $r = TenantAdmin::retention($id);
+        Tenants::event($id, 'retention_changed', "Audit log: " . ($r['auditDays'] ?: 'forever') . ' days; raw punches: ' . ($r['punchDays'] ?: 'forever') . ' days', $request->user());
+
+        return response()->json(['message' => 'Data-retention policy saved.', 'data' => $r]);
+    }
+
+    /** POST /setup-checklist/defaults — Indian starter departments, leave types, holidays, allowances */
+    public function loadDefaults(Request $request): JsonResponse
+    {
+        $ctx = new ApiContext($request->user());
+        if ($ctx->isSuperAdmin() || ! $ctx->companyId || $ctx->isEmployee() || ! \App\Api\ModuleEngine::make($ctx, 'departments')->allows('create')) {
+            abort(403, 'Only company administrators can load the starter setup.');
+        }
+        $r = TenantAdmin::provision($ctx->companyId, $request->user());
+
+        return response()->json(['message' => $r['total'] ? "Starter setup loaded: {$r['total']} records added." : 'Everything in the starter setup already exists.', 'data' => $r]);
+    }
+
+    /** GET /platform/backups/{id}/download — super admin only (backups hold password hashes) */
+    public function downloadBackup(Request $request, int $id): BinaryFileResponse
+    {
+        if ($request->user()->type !== 'superadmin') {
+            abort(403);
+        }
+        $b = DB::table('tenant_backups')->find($id);
+        if (! $b || ! is_file(TenantAdmin::backupPath($b))) {
+            abort(404);
+        }
+
+        return response()->download(TenantAdmin::backupPath($b), "company-{$b->company_id}-backup-" . substr((string) $b->created_at, 0, 10) . '.json.gz');
     }
 
     /** GET /setup-checklist — getting-started steps for company admins */

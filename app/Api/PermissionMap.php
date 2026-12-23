@@ -25,6 +25,8 @@ class PermissionMap
         'subscriptionPlans' => 'plans',
         'companies' => 'companies',
         'tenantEvents' => 'companies',
+        'tenantBackups' => 'companies',
+        'privacyRequests' => 'employees',
         'travel' => 'trips',
         // employee profile sections and job history follow the employee master's permissions
         'employeeFamily' => 'employees',
@@ -156,6 +158,7 @@ class PermissionMap
         'analytics' => ['view-employees', 'manage-employees', 'manage-any-employees'],
         // Reports & BI: each board checks its own module (Bi::BOARDS); the page needs one of these
         // Data migration & implementation plan: create rights per dataset are checked again by each module
+        'privacy' => ['manage-employees', 'edit-employees', 'manage-any-employees'],
         'migration' => ['manage-employees', 'create-employees', 'manage-any-employees'],
         'reports' => ['view-employees', 'manage-employees', 'manage-any-employees', 'manage-payroll', 'view-payroll', 'manage-attendance', 'view-attendance', 'manage-job-postings'],
     ];

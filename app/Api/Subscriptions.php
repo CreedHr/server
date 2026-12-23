@@ -339,7 +339,7 @@ class Subscriptions
         $companyUsers = DB::table('users')->where('id', $companyId)->orWhere('created_by', $companyId)->pluck('id');
         $employees = DB::table('employees')->whereIn('created_by', $companyUsers)->count();
         $users = Billing::seatCount($companyId);
-        $storageMb = round((float) DB::table('media')->whereIn('created_by', $companyUsers)->sum('size') / 1048576, 1);
+        $storageMb = round(TenantAdmin::storageBytes($companyId) / 1048576, 1);
         $onTrial = $c && in_array($c->is_trial, ['on', '1', 1, true], true);
         $endsAt = $onTrial ? $c->trial_expire_date : ($c->plan_expire_date ?? null);
 

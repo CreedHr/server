@@ -160,7 +160,16 @@ class PlatformController extends Controller
                     $this->f('billing_invoice_prefix', 'Invoice number prefix', 'text', ['rules' => ['nullable', 'regex:/^[A-Z0-9-]{1,8}$/'], 'help' => 'Invoices are numbered PREFIX/2026-27/00001.']),
                     $this->f('billing_reminder_days', 'Renewal reminders (days before expiry)', 'text', ['rules' => ['nullable', 'regex:/^\d{1,2}(,\d{1,2})*$/'], 'help' => 'Comma separated, e.g. 7,3,1']),
                     $this->f('billing_grace_days', 'Grace period after expiry (days)', 'number', ['rules' => 'nullable|integer|min:0|max:60', 'help' => 'After this the company moves to the default (free) plan.']),
+                ],
+            ],
+            'tenants' => [
+                'label' => 'Companies & data', 'description' => 'Company backups, deletion grace period, API limits and the default data-retention policy.',
+                'tiers' => ['superadmin'], 'store' => 'settings',
+                'fields' => [
                     $this->f('tenant_deletion_grace_days', 'Days before a closed account is deleted', 'number', ['rules' => 'nullable|integer|min:1|max:365', 'help' => 'When a company closes its account (or you delete it), its data is kept read-only this long, then permanently deleted. Default 30.']),
+                    $this->f('tenant_backup_keep_days', 'Automatic daily backups: keep for (days)', 'number', ['rules' => 'nullable|integer|min:0|max:365', 'help' => '0 = no automatic backups. Each company is backed up once a day and copies older than this are removed. Manual backups are kept until deleted.']),
+                    $this->f('tenant_api_rate_per_minute', 'API requests per minute, per company', 'number', ['rules' => 'nullable|integer|min:60|max:100000', 'help' => 'Shared by all users and API keys of one company. Default 1200.']),
+                    $this->f('retention_audit_days_default', 'Default audit-log retention (days)', 'number', ['rules' => ['nullable', 'integer', 'min:0', 'max:3650'], 'help' => '0 = keep forever. A company can set its own period under Settings → Account & data.']),
                 ],
             ],
             'recaptcha' => [

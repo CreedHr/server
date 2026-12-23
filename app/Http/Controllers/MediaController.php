@@ -383,9 +383,8 @@ class MediaController extends Controller
         if (! $companyId) {
             return (float) $user->storage_limit;
         }
-        $ids = User::where('created_by', $companyId)->orWhere('id', $companyId)->pluck('id');
-
-        return (float) Media::whereIn('created_by', $ids)->sum('size');
+        // media library + employee documents count against the same plan quota
+        return \App\Api\TenantAdmin::storageBytes((int) $companyId);
     }
 
     private function updateStorageUsage($user, $size)

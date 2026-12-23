@@ -344,6 +344,7 @@ class DocumentCenter
         if ((in_array($ext, $images, true) && ! str_starts_with($mime, 'image/')) || ($ext === 'pdf' && $mime !== 'application/pdf')) {
             throw ValidationException::withMessages(['file' => 'The file content does not match its .' . $ext . ' extension.']);
         }
+        TenantAdmin::assertStorage((int) $companyId, (int) $file->getSize());   // plan storage quota
         $disk = self::disk();
         $path = $file->storeAs("employee-documents/{$companyId}/{$employeeId}", Str::uuid() . '.' . $ext, $disk);
         if (! $path) {

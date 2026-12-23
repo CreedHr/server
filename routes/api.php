@@ -32,6 +32,9 @@ Route::prefix('v1')->group(function () {
         'time' => now()->toIso8601String(),
     ]));
 
+    // uptime monitors / load balancers: dependency checks, no data
+    Route::get('health', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'health'])->middleware('throttle:public');
+
     Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:auth-login');
     Route::get('public/branding', [\App\Http\Controllers\Api\V1\PlatformController::class, 'publicBranding']);
     Route::get('public/media/{file}', [\App\Http\Controllers\MediaController::class, 'publicFile'])->where('file', '[A-Za-z0-9._-]+');
@@ -77,7 +80,7 @@ Route::prefix('v1')->group(function () {
     });
 
     // session routes stay reachable so the app can show "plan expired" and let users sign out
-    Route::middleware('auth:sanctum')->group(function () {
+    Route::middleware(['auth:sanctum', 'api.key', 'throttle:tenant-api'])->group(function () {
         Route::get('auth/me', [AuthController::class, 'me']);
         Route::put('auth/active-role', [AuthController::class, 'setActiveRole']);
         Route::post('auth/logout', [AuthController::class, 'logout']);
@@ -104,18 +107,34 @@ Route::prefix('v1')->group(function () {
 
         Route::get('public/cookie-consent/download', [PublicController::class, 'cookieDownload']);
 
+        // privacy (DPDP): notice, my choices and my data stay reachable on an expired plan
+        Route::get('privacy/me', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'me']);
+        Route::post('privacy/accept', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'accept']);
+        Route::get('privacy/my-data', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'myData'])->middleware('throttle:billing');
+
         // tenant lifecycle: data export and account closure stay open on an expired, archived or closing account
         Route::get('account/data', [\App\Http\Controllers\Api\V1\TenantController::class, 'show']);
         Route::post('account/export', [\App\Http\Controllers\Api\V1\TenantController::class, 'export'])->middleware('throttle:billing');
         Route::get('account/exports/{id}/download', [\App\Http\Controllers\Api\V1\TenantController::class, 'download'])->whereNumber('id');
         Route::post('account/close', [\App\Http\Controllers\Api\V1\TenantController::class, 'close'])->middleware('throttle:billing');
         Route::post('account/close/cancel', [\App\Http\Controllers\Api\V1\TenantController::class, 'cancelClose']);
+        Route::get('account/api-keys', [\App\Http\Controllers\Api\V1\TenantController::class, 'apiKeys']);
+        Route::post('account/api-keys', [\App\Http\Controllers\Api\V1\TenantController::class, 'createApiKey'])->middleware('throttle:billing');
+        Route::delete('account/api-keys/{id}', [\App\Http\Controllers\Api\V1\TenantController::class, 'revokeApiKey'])->whereNumber('id');
+        Route::put('account/retention', [\App\Http\Controllers\Api\V1\TenantController::class, 'saveRetention']);
     });
 
-    Route::middleware(['auth:sanctum', 'plan.access'])->group(function () {
+    Route::middleware(['auth:sanctum', 'api.key', 'throttle:tenant-api', 'plan.access'])->group(function () {
 
         Route::get('dashboard', [WorkspaceController::class, 'dashboard']);
         Route::get('dashboard/insights', [\App\Http\Controllers\Api\V1\DashboardController::class, 'insights']);
+        // Privacy & data governance (Sections L, N)
+        Route::get('privacy/admin', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'overview']);
+        Route::put('privacy/notice', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'saveNotice']);
+        Route::put('privacy/retention', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'saveRetention']);
+        Route::post('privacy/retention/{rule}/run', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'runRule'])->where('rule', '[A-Za-z]+');
+        Route::get('privacy/quality', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'quality']);
+
         // Implementation & data migration (Section J)
         Route::get('migration', [\App\Http\Controllers\Api\V1\MigrationController::class, 'index']);
         Route::get('migration/templates/{dataset}', [\App\Http\Controllers\Api\V1\MigrationController::class, 'template'])->where('dataset', '[A-Za-z]+');
@@ -139,6 +158,8 @@ Route::prefix('v1')->group(function () {
         Route::post('bi/feed', [\App\Http\Controllers\Api\V1\BiController::class, 'rotateFeed']);
         Route::delete('bi/feed', [\App\Http\Controllers\Api\V1\BiController::class, 'revokeFeed']);
         Route::get('setup-checklist', [\App\Http\Controllers\Api\V1\TenantController::class, 'checklist']);
+        Route::post('setup-checklist/defaults', [\App\Http\Controllers\Api\V1\TenantController::class, 'loadDefaults']);
+        Route::get('platform/backups/{id}/download', [\App\Http\Controllers\Api\V1\TenantController::class, 'downloadBackup'])->whereNumber('id');
         Route::get('attendance/today', [WorkspaceController::class, 'today']);
         Route::post('attendance/clock-in', [WorkspaceController::class, 'clockIn']);
         Route::post('attendance/clock-out', [WorkspaceController::class, 'clockOut']);
@@ -170,6 +191,7 @@ Route::prefix('v1')->group(function () {
         Route::post('ai/assistant', [AiController::class, 'ask'])->middleware('throttle:ai');
 
         Route::get('modules', [ModuleController::class, 'index']);
+        Route::get('modules/{module}/{id}/history', [\App\Http\Controllers\Api\V1\HistoryController::class, 'record'])->whereNumber('id');
         Route::get('modules/{module}', [ModuleController::class, 'list']);
         Route::get('modules/{module}/meta', [ModuleController::class, 'meta']);
         Route::post('modules/{module}', [ModuleController::class, 'store']);
@@ -233,6 +255,7 @@ Route::prefix('v1')->group(function () {
         Route::get('config/security', [UserAdminController::class, 'security']);
         Route::put('config/security', [UserAdminController::class, 'saveSecurity']);
         Route::get('audit-logs', [UserAdminController::class, 'auditLogs']);
+        Route::get('audit-logs/changes', [\App\Http\Controllers\Api\V1\HistoryController::class, 'feed']);
         Route::get('onboarding-tasks/{id}/download', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'download'])->whereNumber('id');
         Route::post('attendance/import', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'import']);
         Route::post('attendance/process', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'process']);

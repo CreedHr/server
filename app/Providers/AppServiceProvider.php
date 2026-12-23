@@ -30,6 +30,23 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        // change history: commands and scheduled jobs write as "System (<command>)", and every
+        // migration run attaches the history trigger to newly created tables
+        \Illuminate\Support\Facades\Event::listen(\Illuminate\Console\Events\CommandStarting::class, function ($e) {
+            if ($e->command && ! in_array($e->command, ['migrate', 'migrate:fresh', 'migrate:rollback', 'db:seed', 'config:cache', 'cache:clear'], true)) {
+                \App\Api\ChangeHistory::tag(null, 'System (' . $e->command . ')', null, null, 'artisan ' . $e->command);
+            }
+        });
+        \Illuminate\Support\Facades\Event::listen(\Illuminate\Database\Events\MigrationsEnded::class, function ($e) {
+            if (($e->method ?? 'up') === 'up') {
+                try {
+                    \App\Api\ChangeHistory::sync();
+                } catch (\Throwable $x) {
+                    report($x);
+                }
+            }
+        });
+
         // Register the UserObserver
         User::observe(UserObserver::class);
         
@@ -47,6 +64,23 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('auth-password', fn (Request $r) => Limit::perMinute(6)->by(strtolower((string) $r->input('email')) . '|' . $r->ip()));
         RateLimiter::for('ai', fn (Request $r) => Limit::perMinute(30)->by(optional($r->user())->id ?: $r->ip()));
         RateLimiter::for('billing', fn (Request $r) => Limit::perMinute(10)->by(optional($r->user())->id ?: $r->ip()));
+        // per-company API limit (all users and API keys of one company share it; super admin exempt)
+        RateLimiter::for('tenant-api', function (Request $r) {
+            $user = $r->user();
+            if (! $user) {
+                return Limit::perMinute(120)->by($r->ip());
+            }
+            if ($user->type === 'superadmin') {
+                return Limit::none();
+            }
+            $companyId = \App\Api\Tenants::companyOf($user) ?? $user->id;
+            $limit = \Illuminate\Support\Facades\Cache::remember('tenant-api-rate', 60, fn () => \App\Api\TenantAdmin::rateLimit());
+
+            return Limit::perMinute($limit)->by('tenant:' . $companyId)->response(fn () => response()->json([
+                'message' => "Too many requests from your company ({$limit} per minute). Slow down and try again shortly.",
+                'code' => 'tenant_rate_limited',
+            ], 429));
+        });
 
         // Configure dynamic storage disks
         try {

@@ -1455,7 +1455,10 @@ class ModuleRegistry
                     'deletionDue' => F::expr('t.deletion_due_at::date', 'date'),
                     'lastActivity' => F::expr('(select max(x.last_login_at) from users x where x.id = t.id or x.created_by = t.id)::date', 'date'),
                     'activeUsers30d' => F::expr("(select count(*) from users x where (x.id = t.id or x.created_by = t.id) and x.last_login_at >= now() - interval '30 days')", 'int'),
-                    'storageMb' => F::expr('round(coalesce((select sum(m.size) from media m where m.created_by in (select x.id from users x where x.id = t.id or x.created_by = t.id)), 0) / 1048576.0, 1)', 'number'),
+                    'storageMb' => F::expr('round((coalesce((select sum(m.size) from media m where m.created_by in (select x.id from users x where x.id = t.id or x.created_by = t.id)), 0)'
+                        . ' + coalesce((select sum(d.file_size) from employee_documents d where d.company_id = t.id and d.deleted_at is null), 0)) / 1048576.0, 1)', 'number'),
+                    'backups' => F::expr('(select count(*) from tenant_backups b where b.company_id = t.id)', 'int'),
+                    'apiKeys' => F::expr("(select count(*) from personal_access_tokens k where k.tokenable_id = t.id and k.name like 'api-key:%')", 'int'),
                     'extraModules' => F::expr("(select string_agg(v, ', ') from json_array_elements_text(coalesce(t.feature_overrides::json -> 'on', '[]'::json)) v)"),
                     'disabledModules' => F::expr("(select string_agg(v, ', ') from json_array_elements_text(coalesce(t.feature_overrides::json -> 'off', '[]'::json)) v)"),
                 ],
@@ -1470,6 +1473,8 @@ class ModuleRegistry
                     ]),
                     F::field('plan', 'Plan', 'select', ['mode' => 'create', 'options' => $planNames, 'help' => 'Defaults to the default plan.']),
                     F::field('billing', 'Billing cycle', 'select', ['mode' => 'create', 'options' => ['Monthly', 'Yearly'], 'default' => 'Monthly']),
+                    F::field('loadDefaults', 'Load Indian starter setup', 'switch', ['mode' => 'create', 'default' => 'Yes',
+                        'help' => 'Departments, designations, leave types (CL, SL, EL, maternity, LOP), national holidays and standard allowances. The company can edit or remove them.']),
                 ],
                 'create' => function (array $input, ModuleEngine $e) use ($onOff): int {
                     $name = trim((string) ($input['name'] ?? ''));
@@ -1510,6 +1515,9 @@ class ModuleRegistry
                     }
                     $company->save();
                     defaultRoleAndSetting($company);
+                    if ($onOff($input['loadDefaults'] ?? 'Yes')) {
+                        TenantAdmin::provision((int) $company->id, $e->ctx->user);   // tenant provisioning
+                    }
 
                     try { // welcome email (same event as the old CompanyController); mail may not be configured
                         event(new \App\Events\UserCreated($company, $password));
@@ -1626,6 +1634,28 @@ class ModuleRegistry
                         },
                     ],
 
+                    // ---- multi-tenant administration (TenantAdmin)
+                    'provision' => [
+                        'label' => 'Load Indian starter setup', 'icon' => 'package-plus',
+                        'confirm' => 'Add the standard departments, designations, leave types, national holidays and allowances this company does not have yet?',
+                        'visible' => fn (array $row) => ($row['state'] ?? 'Active') === 'Active',
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $r = TenantAdmin::provision($id, $e->ctx->user);
+
+                            return $r['total'] ? "Starter setup loaded: {$r['total']} records added." : 'The company already has everything in the starter setup.';
+                        },
+                    ],
+                    'backupNow' => [
+                        'label' => 'Back up now', 'icon' => 'database-backup',
+                        'confirm' => 'Take a full backup of this company now? Backups are listed under Company backups and can be restored there.',
+                        'visible' => fn (array $row) => ($row['state'] ?? 'Active') !== 'Deleted',
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $b = TenantAdmin::backup($id, $e->ctx->user, 'manual');
+
+                            return "Backup #{$b->id} saved: {$b->tables} tables, {$b->rows} records.";
+                        },
+                    ],
+
                     // ---- tenant lifecycle (Tenants)
                     'suspend' => [
                         'label' => 'Suspend company', 'icon' => 'pause-circle',
@@ -1726,6 +1756,48 @@ class ModuleRegistry
 
                             return ($r['on'] || $r['off']) ? 'Module switches saved.' : 'Switches cleared: the company follows its plan.';
                         },
+                    ],
+                ],
+            ],
+
+            // full per-company backups (TenantAdmin) — super admin only: they hold password hashes
+            'tenantBackups' => [
+                'title' => 'Company backups', 'table' => 'tenant_backups', 'platform' => true, 'self' => null,
+                'scope' => 'global', 'actions' => ['read', 'delete'],
+                'dateFilter' => ['column' => 'created_at', 'label' => 'Taken'],
+                'fields' => [
+                    'company' => F::expr('(select u.name from users u where u.id = t.company_id)'),
+                    'kind' => F::expr('initcap(t.kind)'),
+                    'taken' => F::expr("to_char(t.created_at, 'YYYY-MM-DD HH24:MI')"),
+                    'records' => F::col('rows', 'int'),
+                    'tables' => F::col('tables', 'int'),
+                    'sizeKb' => F::expr('round(t.size / 1024.0)', 'int'),
+                    'restored' => F::expr("to_char(t.restored_at, 'YYYY-MM-DD HH24:MI')"),
+                    'note' => F::col('note'),
+                ],
+                'status' => F::statusExpr("case when t.restored_at is not null then 'Restored' else 'Available' end", ['Available', 'Restored']),
+                'delete' => function (int $id): void {
+                    TenantAdmin::deleteBackup($id);
+                },
+                'rowActions' => [
+                    'restore' => [
+                        'label' => 'Restore this backup', 'icon' => 'rotate-ccw',
+                        'fields' => [F::field('confirm', 'Type the company name to confirm', 'text', ['required' => true,
+                            'help' => 'Replaces all of the company\'s current data with this backup. Changes made since are lost (a backup of the current state is taken first). Everyone in the company is signed out.'])],
+                        'handle' => function (int $id, array $input, ModuleEngine $e) {
+                            $companyId = (int) DB::table('tenant_backups')->where('id', $id)->value('company_id');
+                            $name = (string) DB::table('users')->where('id', $companyId)->value('name');
+                            if (mb_strtolower(trim((string) ($input['confirm'] ?? ''))) !== mb_strtolower(trim($name))) {
+                                throw ValidationException::withMessages(['confirm' => "Type \"{$name}\" to confirm."]);
+                            }
+                            $r = TenantAdmin::restore($id, $e->ctx->user);
+
+                            return "Restored {$r['rows']} records" . ($r['failed'] ? ' (not restored: ' . implode(', ', $r['failed']) . ')' : '') . ". Backup #{$r['safetyBackupId']} holds the data from before the restore.";
+                        },
+                    ],
+                    'download' => [
+                        'label' => 'Download', 'icon' => 'download', 'ability' => 'read',
+                        'handle' => fn (int $id) => ['message' => 'Downloading backup…', 'data' => ['download' => "/platform/backups/{$id}/download", 'fileName' => "backup-{$id}.json.gz"]],
                     ],
                 ],
             ],
@@ -2250,6 +2322,6 @@ class ModuleRegistry
             ],
         ];
 
-        return EmployeePrivacy::apply(SupportAccess::apply(AssetManagement::apply(Performance::apply(TravelExpense::apply(Payroll::apply(LeaveEngine::apply(Attendance::apply(Lifecycle::apply(Onboarding::apply(DocumentCenter::apply(EmployeeMaster::apply(OrgSetup::apply(CompanyFeatures::apply($defs))))))))))))));
+        return EmployeePrivacy::apply(SupportAccess::apply(Privacy::apply(AssetManagement::apply(Performance::apply(TravelExpense::apply(Payroll::apply(LeaveEngine::apply(Attendance::apply(Lifecycle::apply(Onboarding::apply(DocumentCenter::apply(EmployeeMaster::apply(OrgSetup::apply(CompanyFeatures::apply($defs)))))))))))))));
     }
 }

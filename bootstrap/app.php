@@ -28,6 +28,8 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->api(append: [
             DemoModeMiddleware::class,
+            // who / where for the field-level change history (database trigger, App\Api\ChangeHistory)
+            \App\Http\Middleware\TrackChangesContext::class,
         ]);
 
         // API clients never get redirected to a login page.
@@ -39,6 +41,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'role_or_permission' => \Spatie\Permission\Middleware\RoleOrPermissionMiddleware::class,
             'verified' => App\Http\Middleware\EnsureEmailIsVerified::class,
             'plan.access' => \App\Http\Middleware\CheckPlanAccess::class,
+            'api.key' => \App\Http\Middleware\ApiKeyGuard::class,
             'setting' => \App\Http\Middleware\SettingMiddleware::class,
             'recruitment.permission' => \Modules\Recruitment\Http\Middleware\EnsureRecruitmentPermission::class,
         ]);

@@ -170,6 +170,11 @@ class AuthController extends Controller
         $user->save();
 
         defaultRoleAndSetting($user);
+        try { // tenant provisioning: Indian starter masters the new company can edit or delete
+            \App\Api\TenantAdmin::provision((int) $user->id, $user);
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         if ($user->email_verified_at === null) {
             try {
@@ -451,6 +456,8 @@ class AuthController extends Controller
             'app' => [
                 'name' => config('app.name'),
                 'saas' => (bool) config('app.is_saas'),
+                // environment separation: the SPA shows a badge outside production (local / dev / uat / staging)
+                'env' => (string) config('app.env', 'production'),
             ],
         ];
     }
