@@ -127,6 +127,8 @@ Route::prefix('v1')->group(function () {
     Route::middleware(['auth:sanctum', 'api.key', 'throttle:tenant-api', 'plan.access'])->group(function () {
 
         Route::get('dashboard', [WorkspaceController::class, 'dashboard']);
+        // Phase 2 #0011: announcements on the Overview, marked read when opened
+        Route::post('announcements/{id}/read', [WorkspaceController::class, 'readAnnouncement'])->whereNumber('id');
         Route::get('dashboard/insights', [\App\Http\Controllers\Api\V1\DashboardController::class, 'insights']);
         // Privacy & data governance (Sections L, N)
         Route::get('privacy/admin', [\App\Http\Controllers\Api\V1\PrivacyController::class, 'overview']);

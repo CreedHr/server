@@ -38,6 +38,54 @@ class WorkspaceController extends Controller
         return $ctx->isSuperAdmin() ? $q->whereRaw('1 = 0') : $q->whereIn("{$a}.created_by", $ctx->companyUserIds);
     }
 
+    // ------------------------------------------------------------------ announcements (Phase 2 #0011)
+
+    /**
+     * Announcements the caller should see right now: their company's, started, not ended; for a
+     * person with an employee profile only company-wide ones or those aimed at their department
+     * or branch. The super admin sees none (client confidentiality).
+     */
+    private function visibleAnnouncements(ApiContext $ctx): Builder
+    {
+        $today = now()->toDateString();
+        $q = $this->tenant(DB::table('announcements as a'), $ctx, 'a')
+            ->where('a.start_date', '<=', $today)
+            ->where(fn ($w) => $w->whereNull('a.end_date')->orWhere('a.end_date', '>=', $today));
+        $ownEmployee = DB::table('employees')->where('user_id', $ctx->user->id)->first();
+        if ($ownEmployee) {
+            $deptId = $ownEmployee->department_id;
+            $branchId = $ownEmployee->branch_id;
+            $q->where(function ($w) use ($deptId, $branchId) {
+                $w->where('a.is_company_wide', true)
+                    ->orWhereExists(fn ($x) => $x->from('announcement_department as ad')->whereColumn('ad.announcement_id', 'a.id')->where('ad.department_id', $deptId))
+                    ->orWhereExists(fn ($x) => $x->from('announcement_branch as ab')->whereColumn('ab.announcement_id', 'a.id')->where('ab.branch_id', $branchId));
+            });
+        }
+
+        return $q;
+    }
+
+    /** POST /announcements/{id}/read — the caller opened an announcement (dashboard unread badge). */
+    public function readAnnouncement(Request $request, int $id): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        if (! $this->visibleAnnouncements($ctx)->where('a.id', $id)->exists()) {
+            throw new HttpException(404, 'Announcement not found.');
+        }
+        $seen = DB::table('announcement_views')->where('announcement_id', $id)->where('employee_id', $ctx->user->id)->exists();
+        if (! $seen) {
+            DB::table('announcement_views')->insert([
+                'announcement_id' => $id, 'employee_id' => $ctx->user->id,
+                'viewed_at' => now(), 'created_at' => now(), 'updated_at' => now(),
+            ]);
+        }
+        $unread = $this->visibleAnnouncements($ctx)
+            ->whereNotExists(fn ($x) => $x->from('announcement_views as v')->whereColumn('v.announcement_id', 'a.id')->where('v.employee_id', $ctx->user->id))
+            ->count();
+
+        return response()->json(['read' => true, 'unreadAnnouncements' => $unread]);
+    }
+
     // ------------------------------------------------------------------ dashboard
 
     public function dashboard(Request $request): JsonResponse
@@ -170,35 +218,29 @@ class WorkspaceController extends Controller
                 'isToday' => Carbon::parse($r->end_date)->isToday(),
             ])->values();
 
-        $announcementQuery = DB::table('announcements as a')
-            ->whereIn('a.created_by', $ctx->companyUserIds)
-            ->where('a.start_date', '<=', $today)
-            ->where(fn ($w) => $w->whereNull('a.end_date')->orWhere('a.end_date', '>=', $today));
-        $ownEmployee = DB::table('employees')->where('user_id', $ctx->user->id)->first();
-        if ($ownEmployee) {
-            $deptId = $ownEmployee->department_id;
-            $branchId = $ownEmployee->branch_id;
-            $announcementQuery->where(function ($w) use ($deptId, $branchId) {
-                $w->where('a.is_company_wide', true)
-                    ->orWhereExists(fn ($x) => $x->from('announcement_department as ad')->whereColumn('ad.announcement_id', 'a.id')->where('ad.department_id', $deptId))
-                    ->orWhereExists(fn ($x) => $x->from('announcement_branch as ab')->whereColumn('ab.announcement_id', 'a.id')->where('ab.branch_id', $branchId));
-            });
-        }
+        // Phase 2 #0011: the Overview shows the caller's current announcements (unread first)
+        $announcementQuery = $this->visibleAnnouncements($ctx);
         $publishedIds = (clone $announcementQuery)->pluck('a.id');
-        $announcements = $announcementQuery->orderByDesc('a.is_high_priority')->orderByDesc('a.start_date')
-            ->limit(4)
-            ->get(['a.id', 'a.title', 'a.category', 'a.description', 'a.content', 'a.start_date', 'a.is_high_priority'])
+        $readIds = DB::table('announcement_views')->where('employee_id', $ctx->user->id)
+            ->whereIn('announcement_id', $publishedIds)->distinct()->pluck('announcement_id')->map(fn ($v) => (int) $v)->all();
+        $announcements = $announcementQuery
+            ->orderByRaw('case when exists (select 1 from announcement_views v where v.announcement_id = a.id and v.employee_id = ?) then 1 else 0 end', [$ctx->user->id])
+            ->orderByDesc('a.is_high_priority')->orderByDesc('a.start_date')->orderByDesc('a.id')
+            ->limit(5)
+            ->get(['a.id', 'a.title', 'a.category', 'a.description', 'a.content', 'a.start_date', 'a.end_date', 'a.is_high_priority'])
             ->map(fn ($a) => [
                 'id' => (string) $a->id,
                 'title' => (string) $a->title,
                 'category' => (string) $a->category,
                 'excerpt' => Str::limit((string) ($a->description ?: $a->content), 110),
+                'body' => (string) $a->content,
                 'date' => Carbon::parse($a->start_date)->format('M j'),
+                'until' => $a->end_date ? Carbon::parse($a->end_date)->format('M j, Y') : null,
                 'priority' => (bool) $a->is_high_priority,
+                'read' => in_array((int) $a->id, $readIds, true),
             ]);
-        $unreadAnnouncements = max(0, $publishedIds->count() - DB::table('announcement_views')
-            ->where('employee_id', $ctx->user->id)->whereIn('announcement_id', $publishedIds)
-            ->distinct()->count('announcement_id'));
+        $unreadAnnouncements = max(0, $publishedIds->count() - count($readIds));
+        $totalAnnouncements = $publishedIds->count();
 
         // everything the approver acts on: leave, WFH and regularisations still pending
         $pendingApprovals = 0;
@@ -235,6 +277,7 @@ class WorkspaceController extends Controller
                 'onLeaveToday' => [],
                 'announcements' => $announcements,
                 'unreadAnnouncements' => $unreadAnnouncements,
+                'totalAnnouncements' => $totalAnnouncements,
                 'pendingApprovals' => 0,
                 'myPendingLeaves' => $myPendingLeaves,
                 'kpis' => [
@@ -257,6 +300,7 @@ class WorkspaceController extends Controller
             'onLeaveToday' => $colleaguesOnLeave,
             'announcements' => $announcements,
             'unreadAnnouncements' => $unreadAnnouncements,
+            'totalAnnouncements' => $totalAnnouncements,
             'pendingApprovals' => $pendingApprovals,
             'myPendingLeaves' => $myPendingLeaves,
             'kpis' => [

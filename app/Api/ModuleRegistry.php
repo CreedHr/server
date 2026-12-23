@@ -267,11 +267,17 @@ class ModuleRegistry
                 } else {
                     $userId = $userCreate('employee')($userInput + ['role' => 'Employee'], $e);
                 }
-                // company / branch / department numbering series (legacy EMP{id}-0001 without one)
-                $code = EmployeeCode::next($e->ctx, $empRow['branch_id'] ?? null, $empRow['department_id'] ?? null);
+                // numbering series: company / legal entity / business unit / branch / department / category
+                // (legacy EMP{id}-0001 without one); codes are never reused (Phase 2)
+                $code = EmployeeCode::next($e->ctx, $empRow['branch_id'] ?? null, $empRow['department_id'] ?? null, [
+                    'business_unit_id' => $empRow['business_unit_id'] ?? null,
+                    'employment_type' => $empRow['employment_type'] ?? null,
+                ]);
                 $empRow += ['user_id' => $userId, 'employee_id' => $code];
+                $newId = (int) DB::table('employees')->insertGetId($e->autofill('employees', $empRow));
+                EmployeeCode::attach($code, $newId);
 
-                return (int) DB::table('employees')->insertGetId($e->autofill('employees', $empRow));
+                return $newId;
             }
 
             $userId = (int) DB::table('employees')->where('id', $id)->value('user_id');

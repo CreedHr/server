@@ -139,6 +139,7 @@ class EmployeeMaster
                 self::saveExtra($id, $extra, $e, false);
                 if ($code !== null) {
                     DB::table('employees')->where('id', $id)->update(['employee_id' => $code, 'updated_at' => now()]);
+                    EmployeeCode::record($e->ctx->companyId, $code, null, 'manual', $id); // the old code stays reserved too
                 }
                 $after = $e->find($id);
                 if (($before['joined'] ?? null) !== ($after['joined'] ?? null) || ($before['employmentType'] ?? null) !== ($after['employmentType'] ?? null)
@@ -295,6 +296,10 @@ class EmployeeMaster
             }
             if (DB::table('employees')->where('employee_id', $typed)->when($id, fn ($q) => $q->where('id', '!=', $id))->exists()) {
                 throw ValidationException::withMessages(['employeeCode' => "Employee ID {$typed} is already in use."]);
+            }
+            // Phase 2: a code that was ever used (e.g. by a deleted employee) is never given out again
+            if (EmployeeCode::isUsed($typed, $id)) {
+                throw ValidationException::withMessages(['employeeCode' => "Employee ID {$typed} was used before and can't be reused."]);
             }
             $code = $typed;
         }
@@ -817,14 +822,19 @@ class EmployeeMaster
 
     private static function numberingSeries(): array
     {
-        return [
+        $def = [
             'title' => 'Numbering Series', 'table' => 'numbering_series',
             'employee' => 'hidden',
             'fields' => [
                 'name' => F::col('name'),
-                'scope' => F::col('scope', null, ['values' => ['company', 'branch', 'department']]),
+                // Phase 2: + legal entity, business unit and employee category scopes
+                'scope' => F::col('scope', null, ['values' => self::seriesScopes()]),
+                'legalEntity' => F::ref('legal_entities', 'legal_entity_id', 'r.name', false),
+                'businessUnit' => F::ref('business_units', 'business_unit_id', 'r.name', false),
                 'branch' => F::ref('branches', 'branch_id', 'r.name', false),
                 'department' => F::ref('departments', 'department_id', 'r.name', false),
+                'category' => F::col('employment_type', null, ['options' => self::categoryOptions()]),
+                'used' => F::expr('(select count(*) from employee_codes_used u where u.numbering_series_id = t.id)', 'int'),
                 'prefix' => F::col('prefix', null, ['upper' => true]),
                 'suffix' => F::col('suffix', null, ['upper' => true]),
                 'padding' => F::ranged('padding', 1, 10, true),
@@ -837,18 +847,28 @@ class EmployeeMaster
                 $old = $id ? DB::table('numbering_series')->find($id) : null;
                 $scope = $row['scope'] ?? ($old->scope ?? 'company');
                 $row['scope'] = $scope;
-                if ($scope === 'company') {
-                    $row['branch_id'] = null;
-                    $row['department_id'] = null;
-                } elseif ($scope === 'branch') {
-                    $row['department_id'] = null;
-                    if (empty($row['branch_id'] ?? $old->branch_id ?? null)) {
-                        throw ValidationException::withMessages(['branch' => 'Choose the branch this series numbers.']);
+                $v2 = SchemaCache::hasColumn('numbering_series', 'employment_type');
+                // scope → the one id column it needs; the other scope columns are cleared
+                $need = ['branch' => ['branch_id', 'branch', 'branch'], 'department' => ['department_id', 'department', 'department'],
+                    'legal_entity' => ['legal_entity_id', 'legalEntity', 'legal entity'], 'business_unit' => ['business_unit_id', 'businessUnit', 'business unit']];
+                foreach ($need as $s => [$col]) {
+                    if ($s !== $scope && ($v2 || in_array($s, ['branch', 'department'], true))) {
+                        $row[$col] = null;
                     }
-                } else {
-                    $row['branch_id'] = null;
-                    if (empty($row['department_id'] ?? $old->department_id ?? null)) {
-                        throw ValidationException::withMessages(['department' => 'Choose the department this series numbers.']);
+                }
+                if (isset($need[$scope])) {
+                    [$col, $key, $label] = $need[$scope];
+                    if (empty($row[$col] ?? $old->{$col} ?? null)) {
+                        throw ValidationException::withMessages([$key => "Choose the {$label} this series numbers."]);
+                    }
+                }
+                if ($v2) {
+                    if (array_key_exists('employment_type', $row)) {
+                        $row['employment_type'] = trim((string) $row['employment_type']) ?: null;
+                    }
+                    $category = array_key_exists('employment_type', $row) ? $row['employment_type'] : ($old->employment_type ?? null);
+                    if ($scope === 'employee_category' && ! $category) {
+                        throw ValidationException::withMessages(['category' => 'Choose the employee category this series numbers.']);
                     }
                 }
                 $prefix = $row['prefix'] ?? ($old->prefix ?? '');
@@ -857,21 +877,64 @@ class EmployeeMaster
                 }
                 $status = $row['status'] ?? ($old->status ?? 'active');
                 if ($status === 'active') {
-                    $clash = DB::table('numbering_series')->where('company_id', $e->ctx->companyId)->where('status', 'active')
+                    // one active series per exact target (scope + its entity + category filter)
+                    $val = fn (string $col) => array_key_exists($col, $row) ? $row[$col] : ($old->{$col} ?? null);
+                    $q = DB::table('numbering_series')->where('company_id', $e->ctx->companyId)->where('status', 'active')
                         ->where('scope', $scope)
-                        ->where('branch_id', $scope === 'branch' ? ($row['branch_id'] ?? $old->branch_id) : null)
-                        ->where('department_id', $scope === 'department' ? ($row['department_id'] ?? $old->department_id) : null)
-                        ->when($id, fn ($q) => $q->where('id', '!=', $id))->exists();
-                    if ($clash) {
-                        throw ValidationException::withMessages(['scope' => 'An active series already exists for this ' . $scope . '. Deactivate it first.']);
+                        ->when($id, fn ($q) => $q->where('id', '!=', $id));
+                    foreach (array_merge(['branch_id', 'department_id'], $v2 ? ['legal_entity_id', 'business_unit_id'] : []) as $col) {
+                        $q->where($col, $val($col));
+                    }
+                    if ($v2) {
+                        $category = $val('employment_type');
+                        $category
+                            ? $q->whereRaw('lower(employment_type) = ?', [mb_strtolower($category)])
+                            : $q->where(fn ($w) => $w->whereNull('employment_type')->orWhere('employment_type', ''));
+                    }
+                    if ($q->exists()) {
+                        $what = str_replace('_', ' ', $scope) . ($v2 && $val('employment_type') ? ' and category' : '');
+                        throw ValidationException::withMessages(['scope' => "An active series already exists for this {$what}. Deactivate it first."]);
                     }
                 }
 
                 return $row;
             },
-            'formConfig' => ['labels' => ['name' => 'Name', 'scope' => 'Applies to', 'branch' => 'Branch', 'department' => 'Department',
+            'formConfig' => ['labels' => ['name' => 'Name', 'scope' => 'Applies to', 'legalEntity' => 'Legal entity', 'businessUnit' => 'Business unit',
+                'branch' => 'Branch', 'department' => 'Department', 'category' => 'Employee category',
                 'prefix' => 'Prefix', 'suffix' => 'Suffix', 'padding' => 'Digits', 'nextNumber' => 'Next number'], 'locked' => ['name', 'scope']],
         ];
+        if (SchemaCache::hasTable('employee_codes_used')) {
+            // the real next ID: the first number from next_number whose code was never used
+            $fmt = "t.prefix || lpad(n::text, t.padding, '0') || coalesce(t.suffix, '')";
+            $def['fields']['preview'] = F::expr("coalesce((select {$fmt} from generate_series(t.next_number, t.next_number + 1000) n"
+                . " where not exists (select 1 from employee_codes_used u where u.code = {$fmt})"
+                . " and not exists (select 1 from employees x where x.employee_id = {$fmt}) order by n limit 1),"
+                . " t.prefix || lpad(t.next_number::text, t.padding, '0') || coalesce(t.suffix, ''))");
+        }
+        if (! SchemaCache::hasColumn('numbering_series', 'employment_type')) {
+            // database not migrated yet (2026_12_22_000001): keep the previous company / branch / department form
+            unset($def['fields']['legalEntity'], $def['fields']['businessUnit'], $def['fields']['category'], $def['fields']['used'],
+                $def['formConfig']['labels']['legalEntity'], $def['formConfig']['labels']['businessUnit'], $def['formConfig']['labels']['category']);
+            $def['fields']['scope'] = F::col('scope', null, ['values' => ['company', 'branch', 'department']]);
+        }
+
+        return $def;
+    }
+
+    /** "Applies to" values (stored raw, shown humanised: Legal Entity, Business Unit, Employee Category). */
+    private static function seriesScopes(): array
+    {
+        return ['company', 'legal_entity', 'business_unit', 'branch', 'department', 'employee_category'];
+    }
+
+    /** Employee categories = the company's employment types (or the built-in list when none). */
+    private static function categoryOptions(): \Closure
+    {
+        return function (ModuleEngine $e) {
+            $own = self::labels('employment_types')($e);
+
+            return $own ?: ['Full time', 'Part time', 'Contract', 'Intern', 'Probation']; // = the employee form's built-in list
+        };
     }
 
     private static function labels(string $table): \Closure
