@@ -39,7 +39,7 @@ Route::prefix('v1')->group(function () {
     Route::get('public/branding', [\App\Http\Controllers\Api\V1\PlatformController::class, 'publicBranding']);
     Route::get('public/media/{file}', [\App\Http\Controllers\MediaController::class, 'publicFile'])->where('file', '[A-Za-z0-9._-]+');
     Route::get('public/brand-assets/{owner}/{file}', [\App\Http\Controllers\Api\V1\PlatformController::class, 'brandAsset'])->whereNumber('owner')->where('file', '[A-Za-z0-9._-]+');
-    Route::post('auth/register', [AuthController::class, 'register'])->middleware('throttle:auth-register');
+    //Route::post('auth/register', [AuthController::class, 'register'])->middleware('throttle:auth-register');
     Route::post('auth/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:auth-password');
     Route::post('auth/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:auth-password');
     Route::get('auth/email/verify/{id}/{hash}', [AuthController::class, 'verifyEmail'])
