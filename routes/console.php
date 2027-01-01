@@ -224,8 +224,10 @@ Artisan::command('tenants:maintain', function () {
     foreach ($r['purged'] as $id => $stats) {
         $this->info("Company {$id}: {$stats['rows']} rows in {$stats['tables']} tables deleted" . ($stats['failed'] ? ' (failed: ' . implode(', ', $stats['failed']) . ')' : ''));
     }
-    $this->info(count($r['purged']) . " companies purged, {$r['exportsExpired']} export files removed.");
-})->purpose('Purge companies past their deletion date and expire old data exports');
+    $this->info(count($r['purged']) . " companies purged, {$r['exportsExpired']} export files removed, "
+        . "{$r['backups']['made']} backups made, {$r['backups']['removed']} old backups removed, "
+        . "{$r['retention']['audit']} audit log rows and {$r['retention']['punches']} raw punches past retention deleted.");
+})->purpose('Purge closed companies, expire exports, run company backups and apply data-retention policies');
 Schedule::command('tenants:maintain')->dailyAt('03:00')->withoutOverlapping();
 
 /** Phase 2 row 145: birthday and work-anniversary wishes by e-mail to the person celebrating (once a day). */
@@ -235,3 +237,11 @@ Artisan::command('celebrations:notify {date?}', function (?string $date = null) 
 })->purpose('E-mail birthday and work-anniversary wishes');
 
 Schedule::command('celebrations:notify')->dailyAt('08:00')->timezone('Asia/Kolkata')->withoutOverlapping();
+
+/* Privacy (DPDP): run every company's enabled retention rules (Settings → Privacy & data). */
+Artisan::command('privacy:retention', function () {
+    foreach (\App\Api\Privacy::runAll() as $company => $done) {
+        $this->info("Company {$company}: " . json_encode($done));
+    }
+})->purpose('Apply each company retention schedule (Privacy & data)');
+Schedule::command('privacy:retention')->dailyAt('03:30')->withoutOverlapping();

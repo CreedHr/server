@@ -32,7 +32,7 @@ class Tenants
     private const SKIP = [
         'migrations', 'personal_access_tokens', 'password_reset_tokens', 'password_resets', 'sessions',
         'jobs', 'job_batches', 'failed_jobs', 'cache', 'cache_locks', 'plans', 'permissions',
-        'tenant_exports', 'tenant_events', 'languages', 'currencies', 'coupons', 'landing_page_settings',
+        'tenant_exports', 'tenant_events', 'tenant_backups', 'languages', 'currencies', 'coupons', 'landing_page_settings',
     ];
 
     /** Kept after deletion: the platform's own tax and payment records (GST law: keep invoices). */
@@ -128,7 +128,9 @@ class Tenants
         if ($exceptOwner) {
             $ids = array_values(array_diff($ids, [$companyId]));
         }
-        DB::table('personal_access_tokens')->where('tokenable_type', User::class)->whereIn('tokenable_id', $ids)->delete();
+        // API keys (TenantAdmin) survive: requests with them are refused while the account is blocked
+        DB::table('personal_access_tokens')->where('tokenable_type', User::class)->whereIn('tokenable_id', $ids)
+            ->where('name', 'not like', TenantAdmin::KEY_PREFIX . '%')->delete();
     }
 
     private static function company(int $id): object
@@ -196,7 +198,7 @@ class Tenants
         if (in_array(self::state($c), ['closing', 'deleted'], true)) {
             throw ValidationException::withMessages(['_' => self::state($c) === 'deleted' ? 'This company has already been deleted.' : 'Deletion is already scheduled.']);
         }
-        $due = now()->addDays($days ?? self::graceDays())->startOfDay();
+        $due = now('Asia/Kolkata')->addDays($days ?? self::graceDays())->startOfDay();   // Indian calendar date
         self::setState($id, 'closing', $reason ?: null, $due);
         self::revokeTokens($id, true);
         self::event($id, 'deletion_scheduled', trim(($reason ?: '') . ' (data deleted on ' . $due->format('d M Y') . ')'), $actor);
@@ -498,6 +500,12 @@ class Tenants
         // deepest children first
         uksort($map, fn ($a, $b) => [$map[$b]['depth'], $a] <=> [$map[$a]['depth'], $b]);
 
+        // no history of the erased data: recording is off during the purge, earlier history removed after
+        return ChangeHistory::erase(fn () => self::purgeRows($companyId, $c, $map, $ids, $others, $actor), null, [], $companyId);
+    }
+
+    private static function purgeRows(int $companyId, object $c, array $map, array $ids, array $others, ?User $actor): array
+    {
         $deleted = 0;
         $done = [];
         $pending = array_keys($map);
@@ -532,6 +540,11 @@ class Tenants
             @unlink(self::exportPath($x));
         }
         DB::table('tenant_exports')->where('company_id', $companyId)->delete();
+        if (Schema::hasTable('tenant_backups')) {
+            foreach (DB::table('tenant_backups')->where('company_id', $companyId)->pluck('id') as $bid) {
+                TenantAdmin::deleteBackup((int) $bid);
+            }
+        }
         self::event($companyId, 'deleted', count($done) . " tables, {$deleted} rows deleted" . ($pending ? '; could not delete: ' . implode(', ', $pending) : ''), $actor);
 
         return ['tables' => count($done), 'rows' => $deleted, 'failed' => $pending];
@@ -541,11 +554,13 @@ class Tenants
     public static function runDue(): array
     {
         $purged = [];
-        foreach (DB::table('users')->where('type', 'company')->where('tenant_state', 'closing')->where('deletion_due_at', '<=', now())->pluck('id') as $id) {
+        // deletion_due_at holds an Indian (IST) date and time
+        foreach (DB::table('users')->where('type', 'company')->where('tenant_state', 'closing')->where('deletion_due_at', '<=', now('Asia/Kolkata')->toDateTimeString())->pluck('id') as $id) {
             $purged[(int) $id] = self::purge((int) $id);
         }
 
-        return ['purged' => $purged, 'exportsExpired' => self::pruneExports()];
+        return ['purged' => $purged, 'exportsExpired' => self::pruneExports(),
+            'backups' => TenantAdmin::runBackups(), 'retention' => TenantAdmin::applyRetention()];
     }
 
     // ------------------------------------------------------------------ usage & setup
@@ -616,43 +631,5 @@ class Tenants
         } catch (\Throwable $e) {
             report($e);
         }
-    }
-}
-
-/** Minimal zip writer (stored, no compression), so exports do not need the zip PHP extension. */
-final class StoredZip
-{
-    private $fh;
-    private array $central = [];
-    private int $offset = 0;
-
-    public function __construct(string $path)
-    {
-        $this->fh = fopen($path, 'wb');
-    }
-
-    public function add(string $name, string $data): void
-    {
-        $crc = crc32($data);
-        $len = strlen($data);
-        [$time, $date] = self::dosTime();
-        $header = pack('VvvvvvVVVvv', 0x04034b50, 20, 0x0800, 0, $time, $date, $crc, $len, $len, strlen($name), 0) . $name;
-        fwrite($this->fh, $header . $data);
-        $this->central[] = pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 20, 20, 0x0800, 0, $time, $date, $crc, $len, $len, strlen($name), 0, 0, 0, 0, 0, $this->offset) . $name;
-        $this->offset += strlen($header) + $len;
-    }
-
-    public function close(): void
-    {
-        $cd = implode('', $this->central);
-        fwrite($this->fh, $cd . pack('VvvvvVVv', 0x06054b50, 0, 0, count($this->central), count($this->central), strlen($cd), $this->offset, 0));
-        fclose($this->fh);
-    }
-
-    private static function dosTime(): array
-    {
-        $t = getdate();
-
-        return [($t['hours'] << 11) | ($t['minutes'] << 5) | intdiv($t['seconds'], 2), (($t['year'] - 1980) << 9) | ($t['mon'] << 4) | $t['mday']];
     }
 }
