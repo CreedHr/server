@@ -37,6 +37,14 @@ Artisan::command('employees:apply-job-changes', function () {
 
 Schedule::command('employees:apply-job-changes')->dailyAt('00:30')->withoutOverlapping();
 
+// Phase 2: effective-dated policy / configuration changes (App\Api\EffectiveDating)
+Artisan::command('config:apply-scheduled', function () {
+    [$applied, $failed] = \App\Api\EffectiveDating::applyDue();
+    $this->info("Applied {$applied} scheduled configuration change(s); {$failed} failed.");
+})->purpose('Apply policy / configuration changes whose effective date has come');
+
+Schedule::command('config:apply-scheduled')->dailyAt('00:05')->withoutOverlapping();
+
 /** Document expiry alerts: 30, 7 and 0 days before a document expires, to the employee and the uploader. */
 Artisan::command('documents:expiry-alerts', function () {
     $sent = 0;
@@ -219,3 +227,11 @@ Artisan::command('tenants:maintain', function () {
     $this->info(count($r['purged']) . " companies purged, {$r['exportsExpired']} export files removed.");
 })->purpose('Purge companies past their deletion date and expire old data exports');
 Schedule::command('tenants:maintain')->dailyAt('03:00')->withoutOverlapping();
+
+/** Phase 2 row 145: birthday and work-anniversary wishes by e-mail to the person celebrating (once a day). */
+Artisan::command('celebrations:notify {date?}', function (?string $date = null) {
+    $r = \App\Api\Celebrations::notifyDue($date ? \Illuminate\Support\Carbon::parse($date) : null);
+    $this->info("Celebration wishes: {$r['sent']} sent, {$r['skipped']} skipped, {$r['failed']} failed.");
+})->purpose('E-mail birthday and work-anniversary wishes');
+
+Schedule::command('celebrations:notify')->dailyAt('08:00')->timezone('Asia/Kolkata')->withoutOverlapping();

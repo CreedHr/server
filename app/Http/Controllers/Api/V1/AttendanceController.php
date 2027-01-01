@@ -64,6 +64,8 @@ class AttendanceController extends Controller
         if (! $device) {
             throw new HttpException(401, 'Unknown or inactive device.');
         }
+        // Phase 2 #0002: punch times are the device company's local time
+        \App\Api\CompanyTime::useCompany((int) $device->company_id);
         $punches = $request->input('punches');
         if (! is_array($punches) || ! $punches || count($punches) > 500) {
             throw ValidationException::withMessages(['punches' => 'Send 1 to 500 punches.']);

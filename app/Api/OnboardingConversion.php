@@ -129,10 +129,13 @@ class OnboardingConversion
     {
         $user = User::find($userId);
         $company = (string) DB::table('users')->where('id', $ctx->companyId)->value('name');
+        // Phase 2 row 143: tell the joiner the employee ID the numbering series gave them
+        $code = (string) DB::table('employees')->where('user_id', $userId)->value('employee_id');
         try {
             $token = Password::broker()->createToken($user);
             $url = rtrim((string) (env('FRONTEND_URL') ?: config('app.url')), '/') . '/reset-password?token=' . $token . '&email=' . urlencode($user->email);
-            Mail::raw("Dear {$case->first_name},\n\nWelcome to {$company}! Your employee account is ready.\n\nSet your password here (the link expires in 60 minutes; "
+            Mail::raw("Dear {$case->first_name},\n\nWelcome to {$company}! HR has verified your details and your employee account is ready."
+                . ($code !== '' ? "\n\nYour employee ID: {$code}" : '') . "\n\nSet your password here (the link expires in 60 minutes; "
                 . "afterwards use \"Forgot password\" on the sign-in page):\n\n{$url}\n\nYour joining date is {$case->joining_date}.",
                 fn ($m) => $m->to($user->email)->subject("Welcome to {$company}"));
         } catch (\Throwable $mailError) {

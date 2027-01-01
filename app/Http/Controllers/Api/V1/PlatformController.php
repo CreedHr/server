@@ -46,7 +46,13 @@ class PlatformController extends Controller
     /** @return array<string, array{label:string, description:string, tiers:string[], store:string, fields:array}> */
     private function groups(): array
     {
-        $timezones = array_keys(config('timezones', ['UTC' => 'UTC']));
+        $timezones = $this->timezoneOptions();
+        $zoneNow = date_default_timezone_get(); // the CompanyTimezone middleware already applied the caller's company zone
+        $zoneHelp = 'Pick the time zone your company works in (for India: Asia/Kolkata, India Standard Time, GMT+05:30). '
+            . 'It decides what "now" and "today" are for everyone in the company: attendance dates, clock-in and clock-out times, late marks, '
+            . 'leave and holiday dates, scheduled changes, and the times shown on screens, reports and e-mails. '
+            . 'Times already recorded keep the value they were saved with. Right now it is '
+            . (new \DateTimeImmutable('now', new \DateTimeZone($zoneNow)))->format('d M Y, H:i') . " in {$zoneNow}.";
         $languages = collect(json_decode((string) @file_get_contents(resource_path('lang/language.json')), true) ?: [['code' => 'en', 'name' => 'English']])
             ->map(fn ($l) => ['value' => $l['code'], 'label' => $l['name'] . ' (' . $l['code'] . ')'])->values()->all();
         $currencies = DB::table('currencies')->orderBy('code')->get(['code', 'name'])
@@ -73,7 +79,7 @@ class PlatformController extends Controller
                     $this->f('calendarStartDay', 'Week starts on', 'select', ['rules' => 'required|string', 'options' => [
                         ['value' => 'sunday', 'label' => 'Sunday'], ['value' => 'monday', 'label' => 'Monday'],
                     ]]),
-                    $this->f('defaultTimezone', 'Timezone', 'select', ['options' => $timezones, 'rules' => 'required|string']),
+                    $this->f('defaultTimezone', 'Timezone', 'select', ['options' => $timezones, 'rules' => ['required', 'string', 'timezone:all'], 'help' => $zoneHelp]),
                     $this->f('emailVerification', 'Require email verification on sign-up', 'switch', ['tier' => 'superadmin']),
                     $this->f('landingPageEnabled', 'Public landing page enabled', 'switch', ['tier' => 'superadmin']),
                 ],
@@ -402,8 +408,18 @@ class PlatformController extends Controller
             }
         }
 
+        if ($group === 'system') {
+            \App\Api\CompanyTime::forget($this->owner($ctx));
+        }
         if ($group === 'brand') {
-            \Illuminate\Support\Facades\Cache::forget("branding:{$this->owner($ctx)}");
+            $owner = $this->owner($ctx);
+            if (array_intersect_key($input, array_flip(['themeColor', 'customColor', 'themeMode']))) {
+                $marked = DB::table('settings')->where('user_id', $owner)->where('key', self::THEME_CHOSEN)->update(['value' => '1', 'updated_at' => now()]);
+                if (! $marked) {
+                    DB::table('settings')->insert(['user_id' => $owner, 'key' => self::THEME_CHOSEN, 'value' => '1', 'created_at' => now(), 'updated_at' => now()]);
+                }
+            }
+            \Illuminate\Support\Facades\Cache::forget("branding:{$owner}");
         }
 
         return response()->json([
@@ -573,20 +589,49 @@ class PlatformController extends Controller
         return $this->uploadFile($request, 'google-calendar', 'googleCalendarJsonPath');
     }
 
+    /** Time zone choices, value = zone id, label = "(GMT+05:30) Asia/Kolkata (India Standard Time)"; India first. */
+    private function timezoneOptions(): array
+    {
+        $names = config('timezones', ['UTC' => 'UTC']);
+        $out = [];
+        foreach ($names as $zone => $label) {
+            if (! \App\Api\CompanyTime::valid($zone)) {
+                continue;
+            }
+            $name = trim((string) preg_replace('/^\(GMT[^)]*\)\s*/', '', (string) $label)) ?: $zone;
+            $out[$zone] = ['value' => $zone, 'label' => \App\Api\CompanyTime::offset($zone) . ' ' . $name];
+        }
+        $first = array_values(array_filter([$out['Asia/Kolkata'] ?? null, $out['UTC'] ?? null]));
+        $rest = array_values(array_diff_key($out, array_flip(['Asia/Kolkata', 'UTC'])));
+
+        return array_merge($first, $rest);
+    }
+
+    /** Settings key set once an account saves its theme colour / mode in Settings → Brand. */
+    public const THEME_CHOSEN = 'brandThemeChosen';
+
+    public const THEME_PALETTE = ['yellow' => '#eab308', 'blue' => '#2b9cf2', 'green' => '#10b981', 'purple' => '#8b5cf6', 'orange' => '#f97316', 'red' => '#ef4444'];
+
     /** Brand values of one owner (company or super admin), with public URLs. */
     public static function brandOf(int $owner): array
     {
         return \Illuminate\Support\Facades\Cache::remember("branding:{$owner}", 600, function () use ($owner) {
-            $s = DB::table('settings')->where('user_id', $owner)->whereIn('key', ['titleText', 'footerText', 'logoLight', 'logoDark', 'favicon', 'themeColor', 'customColor'])->pluck('value', 'key');
+            $s = DB::table('settings')->where('user_id', $owner)->whereIn('key', ['titleText', 'footerText', 'logoLight', 'logoDark', 'favicon', 'themeColor', 'customColor', 'themeMode', self::THEME_CHOSEN])->pluck('value', 'key');
             $url = fn (?string $p) => $p && \Illuminate\Support\Facades\Storage::disk('public')->exists($p) ? self::publicUrl($p) : null;
-            $palette = ['yellow' => '#eab308', 'blue' => '#2b9cf2', 'green' => '#10b981', 'purple' => '#8b5cf6', 'orange' => '#f97316', 'red' => '#ef4444'];
             $theme = $s['themeColor'] ?? null;
-            // 'yellow' is the old template's seeded default for every account, not a colour anyone chose
-            $accent = $theme === 'custom' ? ($s['customColor'] ?? null) : ($theme === 'yellow' ? null : ($palette[$theme] ?? null));
+            // Every account was seeded with yellow / light by the old template. Those seeded values are not a choice,
+            // so colour and mode only apply once the account has saved Settings → Brand (THEME_CHOSEN marker).
+            $chosen = ! empty($s[self::THEME_CHOSEN]);
+            $accent = $theme === 'custom' ? ($s['customColor'] ?? null) : (self::THEME_PALETTE[$theme] ?? null);
+            if (! $chosen && $theme === 'yellow') {
+                $accent = null;
+            }
+            $mode = $chosen && in_array($s['themeMode'] ?? null, ['light', 'dark', 'system'], true) ? $s['themeMode'] : null;
 
             return ['title' => $s['titleText'] ?? null, 'footer' => $s['footerText'] ?? null,
                 'logoLight' => $url($s['logoLight'] ?? null), 'logoDark' => $url($s['logoDark'] ?? null), 'favicon' => $url($s['favicon'] ?? null),
-                'accent' => $accent && preg_match('/^#[0-9A-Fa-f]{6}$/', $accent) ? $accent : null];
+                'accent' => $accent && preg_match('/^#[0-9A-Fa-f]{6}$/', $accent) ? strtolower($accent) : null,
+                'mode' => $mode];
         });
     }
 
@@ -606,7 +651,7 @@ class PlatformController extends Controller
         if ($host !== '' && \Illuminate\Support\Facades\Schema::hasTable('company_domains')) {
             $owner = DB::table('company_domains')->where('domain', $host)->whereNotNull('verified_at')->value('company_id');
         }
-        $platform = ($p = self::platformOwner()) ? self::brandOf($p) : ['title' => null, 'footer' => null, 'logoLight' => null, 'logoDark' => null, 'favicon' => null, 'accent' => null];
+        $platform = ($p = self::platformOwner()) ? self::brandOf($p) : ['title' => null, 'footer' => null, 'logoLight' => null, 'logoDark' => null, 'favicon' => null, 'accent' => null, 'mode' => null];
         if (! $owner) {
             return response()->json($platform);
         }
@@ -710,7 +755,7 @@ class PlatformController extends Controller
         $platform = ($p = self::platformOwner()) ? self::brandOf($p) : [];
         $own = self::brandOf($this->owner($ctx));
         $out = [];
-        foreach (['title', 'footer', 'logoLight', 'logoDark', 'favicon', 'accent'] as $k) {
+        foreach (['title', 'footer', 'logoLight', 'logoDark', 'favicon', 'accent', 'mode'] as $k) {
             $out[$k] = $own[$k] ?? ($platform[$k] ?? null);
         }
         $out['company'] = $ctx->companyId ? DB::table('users')->where('id', $ctx->companyId)->value('name') : null;

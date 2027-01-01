@@ -111,6 +111,10 @@ class Billing
     /** M1-B3: whether the company's plan includes this module key. */
     public static function planAllows(?int $companyId, string $moduleKey): bool
     {
+        // Phase 2: the company's own Settings → Features switches (whole groups or single modules)
+        if ($companyId !== null && Features::switchedOff($companyId, $moduleKey)) {
+            return false;
+        }
         $group = self::MODULE_GROUP_OF[$moduleKey] ?? null;
         if ($group === null || $companyId === null || ! isSaas()) {
             return true;
@@ -121,6 +125,12 @@ class Billing
     }
 
     private static array $planModulesCache = [];
+
+    /** Forget cached plan modules (after switches change in the same request). */
+    public static function flush(): void
+    {
+        self::$planModulesCache = [];
+    }
 
     public static function planModules(int $companyId): ?array
     {

@@ -28,6 +28,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->api(append: [
             DemoModeMiddleware::class,
+            \App\Http\Middleware\CompanyTimezone::class, // Phase 2 #0002: the company's time zone is the request clock
         ]);
 
         // API clients never get redirected to a login page.
@@ -39,6 +40,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'role_or_permission' => \Spatie\Permission\Middleware\RoleOrPermissionMiddleware::class,
             'verified' => App\Http\Middleware\EnsureEmailIsVerified::class,
             'plan.access' => \App\Http\Middleware\CheckPlanAccess::class,
+            'feature' => \App\Http\Middleware\FeatureEnabled::class, // Phase 2: feature:<group> (Settings → Features)
             'setting' => \App\Http\Middleware\SettingMiddleware::class,
             'recruitment.permission' => \Modules\Recruitment\Http\Middleware\EnsureRecruitmentPermission::class,
         ]);

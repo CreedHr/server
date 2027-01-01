@@ -2256,6 +2256,7 @@ class ModuleRegistry
             ],
         ];
 
-        return EmployeePrivacy::apply(SupportAccess::apply(AssetManagement::apply(Performance::apply(TravelExpense::apply(Payroll::apply(LeaveEngine::apply(Attendance::apply(Lifecycle::apply(Onboarding::apply(DocumentCenter::apply(EmployeeMaster::apply(OrgSetup::apply(CompanyFeatures::apply($defs))))))))))))));
+        // Phase 2: effective-dated edits of policies / configuration wrap the final definitions
+        return EffectiveDating::apply(RequestHistory::apply(Holidays::apply(EmployeePrivacy::apply(SupportAccess::apply(AssetManagement::apply(Performance::apply(TravelExpense::apply(Payroll::apply(LeaveEngine::apply(Attendance::apply(Lifecycle::apply(Onboarding::apply(DocumentCenter::apply(EmployeeMaster::apply(OrgSetup::apply(CompanyFeatures::apply($defs)))))))))))))))));
     }
 }

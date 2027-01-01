@@ -39,6 +39,12 @@ class AccountController extends Controller
 
     private const SYSTEM_ROLES = ['superadmin', 'company'];
 
+    /** Roles every company has; their internal name never changes (users.type, TenantRoles::find). */
+    private const BUILT_IN_ROLES = ['employee', 'hr', 'manager'];
+
+    /** Names a new or renamed role can't take, compared without spaces / punctuation, case-insensitive. */
+    private const RESERVED_ROLE_NAMES = ['superadmin', 'company', 'companyadmin', 'admin', 'owner', 'employee', 'hr', 'manager'];
+
     /** Permission modules a tier may grant (config/role-permissions.php, like the old RoleController). */
     private function allowedPermissions(ApiContext $ctx): \Illuminate\Database\Eloquent\Builder
     {
@@ -96,7 +102,18 @@ class AccountController extends Controller
             'system' => in_array($role->name, self::SYSTEM_ROLES, true),
             'users' => DB::table('model_has_roles')->where('role_id', $role->id)->count(),
             'permissions' => $role->permissions->pluck('name')->values(),
+            // Phase 2 row 146: data access level of the role (users can override it on the Users page)
+            'accessLevel' => \App\Api\AccessScope::LEVELS[$role->access_scope ?? 'company'] ?? 'Company',
+            'accessTargets' => \App\Api\AccessScope::roleReady() && isset(\App\Api\AccessScope::TARGETS[$role->access_scope ?? ''])
+                ? \App\Api\AccessScope::names((string) $role->access_scope, $role->access_scope === 'location'
+                    ? array_values(array_filter((array) json_decode((string) $role->access_values, true)))
+                    : \App\Api\AccessScope::ids($role->access_values)) : [],
         ];
+    }
+
+    private function accessValues(array $access): array
+    {
+        return $access[0] === 'location' ? array_values(array_filter((array) json_decode((string) $access[1], true))) : \App\Api\AccessScope::ids($access[1]);
     }
 
     public function roles(Request $request): JsonResponse
@@ -116,10 +133,19 @@ class AccountController extends Controller
             ->map(fn ($items, $module) => [
                 'module' => $module,
                 'label' => Str::headline(str_replace(['-', '_'], ' ', (string) $module)),
-                'permissions' => $items->map(fn ($p) => ['name' => $p->name, 'label' => $p->label ?: Str::headline($p->name)])->values(),
+                'permissions' => $items->map(fn ($p) => ['name' => $p->name, 'label' => $p->label ?: Str::headline($p->name),
+                    // Phase 2 row 146: View / Add / Edit / Delete / Approve / Reject / Export column, null = other action
+                    'column' => \App\Api\RoleAccess::column($p->name)])->values(),
             ])->values();
+        $levels = [];
+        foreach (\App\Api\AccessScope::LEVELS as $key => $label) {
+            $target = \App\Api\AccessScope::TARGETS[$key] ?? null;
+            $levels[] = ['key' => $key, 'label' => $label, 'target' => $target ? $target[1] : null,
+                'options' => $target && ! $ctx->isSuperAdmin() ? \App\Api\AccessScope::options($ctx, $key) : []];
+        }
 
-        return response()->json(['groups' => $grouped]);
+        return response()->json(['groups' => $grouped, 'columns' => \App\Api\RoleAccess::COLUMNS,
+            'levels' => \App\Api\AccessScope::roleReady() ? $levels : []]);
     }
 
     private function validateRole(Request $request, ApiContext $ctx, ?Role $role = null): array
@@ -129,13 +155,33 @@ class AccountController extends Controller
             'description' => 'nullable|string|max:500',
             'permissions' => 'array',
             'permissions.*' => 'string',
+            'accessLevel' => 'nullable|string|max:40',
+            'accessTargets' => 'nullable',
         ]);
-        $slug = Str::slug($data['label']);
-        // compare the human label too: "Super Admin" must not slip past as "super-admin"
-        $reserved = array_merge(self::SYSTEM_ROLES, ['employee', 'hr', 'manager', 'company-admin', 'company-admin-']);
-        if (in_array($slug, $reserved, true) || in_array(strtolower(trim($data['label'])), ['super admin', 'company admin', 'employee', 'hr', 'manager'], true)) {
-            throw ValidationException::withMessages(['label' => 'That name is reserved.']);
+        // Phase 2 row 146: the role's data access level (company, legal entity, business unit, branch, …)
+        $data['access'] = null;
+        if (\App\Api\AccessScope::roleReady() && array_key_exists('accessLevel', $data)) {
+            [$level, $values] = \App\Api\AccessScope::parse($ctx, $data['accessLevel'], $request->input('accessTargets', []), 'accessLevel', false);
+            $data['access'] = [$level === 'company' ? null : $level, $values ? json_encode(array_values($values)) : null];
         }
+        // Phase 2 bug fix (2026-12-23): one space between words, so "Super  Admin" can't slip past
+        $data['label'] = trim((string) preg_replace('/\s+/u', ' ', $data['label']));
+        $norm = fn (?string $s) => mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', (string) $s)));
+        $builtIn = $role && in_array($role->name, self::BUILT_IN_ROLES, true);
+        // keeping a role's current name is never "reserved" (this blocked every save of HR / Manager / Employee)
+        $unchanged = $role && $norm($data['label']) === $norm($role->label ?: $role->name);
+        if ($builtIn && $role->name === 'employee' && ! $unchanged) {
+            throw ValidationException::withMessages(['label' => 'The Employee role cannot be renamed. You can change its permissions.']);
+        }
+        if (! $unchanged) {
+            // compare without spaces / punctuation: "Super-Admin", "super  admin", "HR" are all reserved
+            $squashed = preg_replace('/[^a-z0-9]/', '', $norm($data['label']));
+            if (in_array($squashed, self::RESERVED_ROLE_NAMES, true)) {
+                throw ValidationException::withMessages(['label' => 'That name is reserved.']);
+            }
+        }
+        // built-in roles keep their internal name: users.type and role look-ups depend on it
+        $slug = $builtIn ? $role->name : Str::slug($data['label']);
         // role names are unique inside a tenant, not across the whole platform
         $clash = Role::where('name', $slug)->where('guard_name', 'web')
             ->when(! $ctx->isSuperAdmin(), fn ($q) => $q->where('created_by', $ctx->user->id))
@@ -143,8 +189,11 @@ class AccountController extends Controller
         if ($clash) {
             throw ValidationException::withMessages(['label' => "A role named '{$data['label']}' already exists."]);
         }
-        $requested = $data['permissions'] ?? [];
+        $requested = array_values(array_unique($data['permissions'] ?? []));
         $allowed = $this->allowedPermissions($ctx)->whereIn('name', $requested)->pluck('name')->all();
+        // permissions the role already holds may be kept (seeded roles carry some that aren't grantable now)
+        $kept = $role ? array_values(array_intersect($requested, $role->permissions->pluck('name')->all())) : [];
+        $allowed = array_values(array_unique(array_merge($allowed, $kept)));
         $dropped = array_values(array_diff($requested, $allowed));
         if ($dropped) {
             throw ValidationException::withMessages([
@@ -164,6 +213,9 @@ class AccountController extends Controller
         $role->name = $slug;
         $role->label = $data['label'];
         $role->description = $data['description'] ?? null;
+        if ($data['access'] !== null) {
+            [$role->access_scope, $role->access_values] = $data['access'];
+        }
         $role->guard_name = 'web';
         $role->created_by = $ctx->user->id;
         $role->save();
@@ -185,11 +237,16 @@ class AccountController extends Controller
         [$data, $slug, $allowed] = $this->validateRole($request, $ctx, $role);
         $oldName = $role->name;
         $oldPermissions = $role->permissions->pluck('name')->all();
+        $oldAccess = \App\Api\AccessScope::roleReady() ? [$role->access_scope, $role->access_values] : null;
         $role->name = $slug;
         $role->label = $data['label'];
         $role->description = $data['description'] ?? null;
+        if ($data['access'] !== null) {
+            [$role->access_scope, $role->access_values] = $data['access'];
+        }
         $role->save();
         $role->syncPermissions($allowed);
+        \App\Api\AccessScope::flush();
         if ($oldName !== $slug) { // users carry their role name in users.type
             $ids = DB::table('model_has_roles')->where('role_id', $role->id)->pluck('model_id');
             DB::table('users')->whereIn('id', $ids)->where('type', $oldName)->update(['type' => $slug]);
@@ -201,6 +258,8 @@ class AccountController extends Controller
             'name' => $oldName !== $slug ? [$oldName, $slug] : null,
             'permissionsAdded' => $added ? [null, implode(', ', $added)] : null,
             'permissionsRemoved' => $removed ? [implode(', ', $removed), null] : null,
+            'accessLevel' => $oldAccess !== null && $oldAccess !== [$role->access_scope, $role->access_values]
+                ? [\App\Api\AccessScope::describe($oldAccess[0] ?? 'company', $this->accessValues($oldAccess)), \App\Api\AccessScope::describe($role->access_scope ?? 'company', $this->accessValues([$role->access_scope, $role->access_values]))] : null,
         ]));
 
         return response()->json($this->roleJson($role->fresh('permissions')));

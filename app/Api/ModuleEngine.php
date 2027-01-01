@@ -342,6 +342,59 @@ class ModuleEngine
         ];
     }
 
+    /**
+     * Phase 2 row 146: may the caller export this module's list? Company owner always (when they can read it);
+     * HR / Manager / custom roles need export-{slug}; employees never.
+     */
+    public function canExport(): bool
+    {
+        if (! $this->allows('read')) {
+            return false;
+        }
+        if ($this->ctx->isSuperAdmin() || $this->ctx->tier === 'company') {
+            return true;
+        }
+        if (! $this->ctx->isStaff()) {
+            return false;
+        }
+        $perm = RoleAccess::exportPermission($this->key, $this->def);
+
+        return $perm !== null && $this->ctx->can($perm);
+    }
+
+    /** CSV of every row the caller can see with the given filters (same scope / masking as the list). */
+    public function exportCsv(array $params): array
+    {
+        $rows = [];
+        $page = 1;
+        do {
+            $chunk = $this->list(['page' => $page, 'pageSize' => self::MAX_PAGE_SIZE] + $params);
+            array_push($rows, ...$chunk['items']);
+            $page++;
+        } while (count($chunk['items']) === self::MAX_PAGE_SIZE && count($rows) < 20000);
+        $labels = $this->def['formConfig']['labels'] ?? [];
+        $cols = [];
+        foreach ($rows as $r) {
+            foreach (array_keys($r) as $k) {
+                if (! str_starts_with((string) $k, '_') && ! isset($cols[$k]) && ! is_array($r[$k])) {
+                    $cols[$k] = $k === 'id' ? 'ID' : ($labels[$k] ?? \Illuminate\Support\Str::headline((string) $k));
+                }
+            }
+        }
+        $safe = fn ($v) => is_string($v) && $v !== '' && in_array($v[0], ['=', '+', '-', '@'], true) && ! is_numeric($v) ? "'" . $v : $v;
+        $fh = fopen('php://temp', 'r+');
+        fwrite($fh, "\xEF\xBB\xBF");
+        fputcsv($fh, array_values($cols));
+        foreach ($rows as $r) {
+            fputcsv($fh, array_map(fn ($k) => $safe(is_bool($r[$k] ?? null) ? (($r[$k] ?? false) ? 'Yes' : 'No') : ($r[$k] ?? '')), array_keys($cols)));
+        }
+        rewind($fh);
+        $csv = stream_get_contents($fh);
+        fclose($fh);
+
+        return [$csv, count($rows)];
+    }
+
     public function find(int $id): array
     {
         $row = $this->selectQuery()->where('t.id', $id)->first();
@@ -668,6 +721,14 @@ class ModuleEngine
         $this->authorize('delete');
         $before = $this->find($id);
         $this->assertStillPending($id, 'cancelled');
+        // Phase 2 (row 141): an employee withdrawing their own pending request cancels it, so it
+        // stays in the request history instead of disappearing (RequestHistory::apply)
+        if (isset($this->def['cancelOnDelete']) && $this->ctx->isEmployee()) {
+            $this->guarded(fn () => ($this->def['cancelOnDelete'])($id));
+            AuditLog::record('cancelled', $this->key, $id, 'Cancelled ' . $this->auditLabel($before), ['status' => [$before['status'] ?? 'Pending', 'Cancelled']], $this->ctx->user, $this->ctx->companyId);
+
+            return;
+        }
         $this->assertNoDependents($id);
 
         $this->guarded(function () use ($id) {
@@ -1350,6 +1411,8 @@ class ModuleEngine
             'form' => isset($this->def['form']) ? $this->resolveFormFields($this->def['form']) : null,
             'actions' => $actions,
             'dateFilter' => isset($this->def['dateFilter']) ? $this->def['dateFilter']['label'] : null,
+            // Phase 2: edits take an "Effective from" date (EffectiveDating)
+            'effectiveDated' => ! empty($this->def['effectiveDated']),
             'can' => [
                 'create' => $this->allows('create'),
                 'read' => $this->allows('read'),
@@ -1415,7 +1478,11 @@ class ModuleEngine
         if (! empty($action['admin']) && ! $this->ctx->isTenantAdmin()) {
             return false;
         }
-        // staff need the action's own permission (approve-leave-applications, assign-assets, …)
+        // Phase 2 row 146: approval-type actions follow the role matrix (approve-{slug} / reject-{slug})
+        if ($this->ctx->isStaff() && $key !== null && ($matrix = RoleAccess::actionPermission($this->key, $this->def, $key))) {
+            return $this->ctx->can($matrix);
+        }
+        // staff need the action's own permission (assign-assets, process-payroll-runs, …)
         if ($this->ctx->isStaff() && ! empty($action['permission'])) {
             return $this->ctx->can($action['permission']);
         }

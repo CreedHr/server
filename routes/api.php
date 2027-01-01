@@ -33,6 +33,9 @@ Route::prefix('v1')->group(function () {
     ]));
 
     Route::post('auth/login', [AuthController::class, 'login'])->middleware('throttle:auth-login');
+    // Phase 2 (row 140): passwordless sign-in with a one-time code sent to the registered mobile
+    Route::post('auth/otp/send', [AuthController::class, 'otpSend'])->middleware('throttle:auth-otp');
+    Route::post('auth/otp/verify', [AuthController::class, 'otpVerify'])->middleware('throttle:auth-otp');
     Route::get('public/branding', [\App\Http\Controllers\Api\V1\PlatformController::class, 'publicBranding']);
     Route::get('public/media/{file}', [\App\Http\Controllers\MediaController::class, 'publicFile'])->where('file', '[A-Za-z0-9._-]+');
     Route::get('public/brand-assets/{owner}/{file}', [\App\Http\Controllers\Api\V1\PlatformController::class, 'brandAsset'])->whereNumber('owner')->where('file', '[A-Za-z0-9._-]+');
@@ -57,6 +60,7 @@ Route::prefix('v1')->group(function () {
         Route::post('attendance/punch', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'punch'])->middleware('throttle:onboarding-portal');
         // candidate pre-boarding portal (the personal link is the credential)
         Route::get('onboarding/{token}', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'show']);
+        Route::get('onboarding/{token}/offer-letter', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'portalOfferLetter'])->middleware('throttle:onboarding-portal');
         Route::post('onboarding/{token}/offer', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'offer'])->middleware('throttle:onboarding-portal');
         Route::post('onboarding/{token}/form', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'form'])->middleware('throttle:onboarding-portal');
         Route::post('onboarding/{token}/tasks/{task}/upload', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'upload'])->whereNumber('task')->middleware('throttle:onboarding-portal');
@@ -117,6 +121,7 @@ Route::prefix('v1')->group(function () {
         Route::get('dashboard', [WorkspaceController::class, 'dashboard']);
         // Phase 2 #0011: announcements on the Overview, marked read when opened
         Route::post('announcements/{id}/read', [WorkspaceController::class, 'readAnnouncement'])->whereNumber('id');
+        Route::get('celebrations', [WorkspaceController::class, 'celebrations']); // Phase 2 row 145
         Route::get('dashboard/insights', [\App\Http\Controllers\Api\V1\DashboardController::class, 'insights']);
         // Implementation & data migration (Section J)
         Route::get('migration', [\App\Http\Controllers\Api\V1\MigrationController::class, 'index']);
@@ -141,10 +146,10 @@ Route::prefix('v1')->group(function () {
         Route::post('bi/feed', [\App\Http\Controllers\Api\V1\BiController::class, 'rotateFeed']);
         Route::delete('bi/feed', [\App\Http\Controllers\Api\V1\BiController::class, 'revokeFeed']);
         Route::get('setup-checklist', [\App\Http\Controllers\Api\V1\TenantController::class, 'checklist']);
-        Route::get('attendance/today', [WorkspaceController::class, 'today']);
-        Route::post('attendance/clock-in', [WorkspaceController::class, 'clockIn']);
-        Route::post('attendance/clock-out', [WorkspaceController::class, 'clockOut']);
-        Route::get('pay/summary', [WorkspaceController::class, 'paySummary']);
+        Route::get('attendance/today', [WorkspaceController::class, 'today'])->middleware('feature:attendance');
+        Route::post('attendance/clock-in', [WorkspaceController::class, 'clockIn'])->middleware('feature:attendance');
+        Route::post('attendance/clock-out', [WorkspaceController::class, 'clockOut'])->middleware('feature:attendance');
+        Route::get('pay/summary', [WorkspaceController::class, 'paySummary'])->middleware('feature:payroll');
         Route::get('plans', [WorkspaceController::class, 'plans']);
         Route::get('settings', [WorkspaceController::class, 'settings']);
         Route::put('settings', [WorkspaceController::class, 'saveSettings']);
@@ -174,8 +179,14 @@ Route::prefix('v1')->group(function () {
         Route::get('modules', [ModuleController::class, 'index']);
         Route::get('modules/{module}', [ModuleController::class, 'list']);
         Route::get('modules/{module}/meta', [ModuleController::class, 'meta']);
+        Route::get('modules/{module}/export', [ModuleController::class, 'export']); // Phase 2 row 146
         Route::post('modules/{module}', [ModuleController::class, 'store']);
         Route::get('modules/{module}/{id}', [ModuleController::class, 'show'])->whereNumber('id');
+        // Phase 2: effective dates — a record's scheduled changes / history, and cancelling a scheduled change
+        Route::get('modules/{module}/{id}/schedule', [ModuleController::class, 'schedule'])->whereNumber('id');
+        Route::delete('config-changes/{id}', [ModuleController::class, 'cancelChange'])->whereNumber('id');
+        // Phase 2 row 138: restore an earlier configuration version (becomes the next version)
+        Route::post('modules/{module}/{id}/versions/{versionId}/restore', [ModuleController::class, 'restoreVersion'])->whereNumber(['id', 'versionId']);
         Route::patch('modules/{module}/{id}', [ModuleController::class, 'update'])->whereNumber('id');
         Route::put('modules/{module}/{id}', [ModuleController::class, 'update'])->whereNumber('id');
         Route::delete('modules/{module}/{id}', [ModuleController::class, 'destroy'])->whereNumber('id');
@@ -214,8 +225,8 @@ Route::prefix('v1')->group(function () {
         Route::put('platform/languages/{locale}', [PlatformLanguagesController::class, 'save']);
 
         // exports that used to be web download routes
-        Route::get('exports/holidays.ics', [ExportController::class, 'holidaysIcal']);
-        Route::get('exports/assets-depreciation.csv', [ExportController::class, 'depreciationCsv']);
+        Route::get('exports/holidays.ics', [ExportController::class, 'holidaysIcal'])->middleware('feature:attendance');
+        Route::get('exports/assets-depreciation.csv', [ExportController::class, 'depreciationCsv'])->middleware('feature:assets');
 
         // company account features
         Route::get('roles', [AccountController::class, 'roles']);
@@ -234,30 +245,38 @@ Route::prefix('v1')->group(function () {
         Route::delete('config/forms/{module}/fields/{key}', [UserAdminController::class, 'destroyField']);
         Route::get('config/security', [UserAdminController::class, 'security']);
         Route::put('config/security', [UserAdminController::class, 'saveSecurity']);
+        // Phase 2: Settings → Features (the company switches features / modules off and on)
+        Route::get('config/features', [UserAdminController::class, 'features']);
+        Route::put('config/features', [UserAdminController::class, 'saveFeatures']);
         Route::get('audit-logs', [UserAdminController::class, 'auditLogs']);
         Route::get('onboarding-tasks/{id}/download', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'download'])->whereNumber('id');
-        Route::post('attendance/import', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'import']);
-        Route::post('attendance/process', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'process']);
-        Route::get('attendance/summary', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'summary']);
-        Route::get('attendance/calendar', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'calendar']);
-        Route::get('attendance/team-calendar', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'teamCalendar']);
-        Route::post('attendance/roster/bulk', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'rosterBulk']);
-        Route::get('payroll/runs/{id}/summary', [\App\Http\Controllers\Api\V1\PayrollController::class, 'summary'])->whereNumber('id');
-        Route::get('payroll/runs/{id}/reports/{type}', [\App\Http\Controllers\Api\V1\PayrollController::class, 'report'])->whereNumber('id');
-        Route::get('payroll/reports/ctc-master', [\App\Http\Controllers\Api\V1\PayrollController::class, 'ctcMaster']);
-        Route::post('payroll/simulate', [\App\Http\Controllers\Api\V1\PayrollController::class, 'simulate']);
-        Route::get('payroll/tax-sheet', [\App\Http\Controllers\Api\V1\PayrollController::class, 'taxSheet']);
-        Route::get('payroll/compliance', [\App\Http\Controllers\Api\V1\PayrollController::class, 'compliance']);
-        Route::post('expenses/{id}/receipt', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'upload'])->whereNumber('id');
-        Route::get('expenses/{id}/receipt', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'download'])->whereNumber('id');
-        Route::get('expenses/export', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'export']);
-        Route::get('performance/appraisals/{id}', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'show'])->whereNumber('id');
-        Route::post('performance/appraisals/{id}/review', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'review'])->whereNumber('id');
-        Route::get('performance/calibration', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'calibration']);
+        Route::get('offers/{id}/offer-letter', [\App\Http\Controllers\Api\V1\OnboardingPortalController::class, 'offerLetter'])->whereNumber('id');
+        Route::post('attendance/import', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'import'])->middleware('feature:attendance');
+        Route::post('attendance/process', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'process'])->middleware('feature:attendance');
+        Route::get('attendance/summary', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'summary'])->middleware('feature:attendance');
+        Route::get('attendance/calendar', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'calendar'])->middleware('feature:attendance');
+        Route::get('attendance/team-calendar', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'teamCalendar'])->middleware('feature:attendance');
+        Route::post('attendance/roster/bulk', [\App\Http\Controllers\Api\V1\AttendanceController::class, 'rosterBulk'])->middleware('feature:attendance');
+        Route::get('payroll/runs/{id}/summary', [\App\Http\Controllers\Api\V1\PayrollController::class, 'summary'])->whereNumber('id')->middleware('feature:payroll');
+        Route::get('payroll/runs/{id}/reports/{type}', [\App\Http\Controllers\Api\V1\PayrollController::class, 'report'])->whereNumber('id')->middleware('feature:payroll');
+        Route::get('payroll/reports/ctc-master', [\App\Http\Controllers\Api\V1\PayrollController::class, 'ctcMaster'])->middleware('feature:payroll');
+        Route::post('payroll/simulate', [\App\Http\Controllers\Api\V1\PayrollController::class, 'simulate'])->middleware('feature:payroll');
+        Route::get('payroll/tax-sheet', [\App\Http\Controllers\Api\V1\PayrollController::class, 'taxSheet'])->middleware('feature:payroll');
+        Route::get('payroll/compliance', [\App\Http\Controllers\Api\V1\PayrollController::class, 'compliance'])->middleware('feature:payroll');
+        Route::post('expenses/{id}/receipt', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'upload'])->whereNumber('id')->middleware('feature:travel');
+        Route::get('expenses/{id}/receipt', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'download'])->whereNumber('id')->middleware('feature:travel');
+        Route::get('expenses/export', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'export'])->middleware('feature:travel');
+        Route::get('performance/appraisals/{id}', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'show'])->whereNumber('id')->middleware('feature:performance');
+        Route::post('performance/appraisals/{id}/review', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'review'])->whereNumber('id')->middleware('feature:performance');
+        Route::get('performance/calibration', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'calibration'])->middleware('feature:performance');
         Route::get('analytics/workforce', [\App\Http\Controllers\Api\V1\PerformanceController::class, 'workforce']);
-        Route::get('assets/dashboard', [\App\Http\Controllers\Api\V1\AssetController::class, 'dashboard']);
-        Route::get('assets/reports/{type}', [\App\Http\Controllers\Api\V1\AssetController::class, 'report']);
-        Route::get('travel/approvals', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'approvals']);
+        Route::get('assets/dashboard', [\App\Http\Controllers\Api\V1\AssetController::class, 'dashboard'])->middleware('feature:assets');
+        Route::get('assets/reports/{type}', [\App\Http\Controllers\Api\V1\AssetController::class, 'report'])->middleware('feature:assets');
+        // Phase 2 (row 141): employee-wise request history / audit trail
+        Route::get('reports/request-history', [\App\Http\Controllers\Api\V1\RequestHistoryController::class, 'index'])->middleware('feature:attendance');
+        Route::get('reports/request-history/export', [\App\Http\Controllers\Api\V1\RequestHistoryController::class, 'export'])->middleware('feature:attendance');
+        Route::get('reports/request-history/{type}/{id}', [\App\Http\Controllers\Api\V1\RequestHistoryController::class, 'show'])->whereNumber('id')->middleware('feature:attendance');
+        Route::get('travel/approvals', [\App\Http\Controllers\Api\V1\TravelExpenseController::class, 'approvals'])->middleware('feature:travel');
         Route::get('lifecycle/exit-analytics', [\App\Http\Controllers\Api\V1\LifecycleController::class, 'exitAnalytics']);
         Route::get('support-access', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'index']);
         Route::post('support-access', [\App\Http\Controllers\Api\V1\SupportAccessController::class, 'store']);

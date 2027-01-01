@@ -86,6 +86,14 @@ class WorkspaceController extends Controller
         return response()->json(['read' => true, 'unreadAnnouncements' => $unread]);
     }
 
+    /** GET /celebrations — birthdays and work anniversaries for the Overview / mobile Today (Phase 2 row 145). */
+    public function celebrations(Request $request): JsonResponse
+    {
+        $days = max(0, min(30, (int) $request->query('days', 7)));
+
+        return response()->json(\App\Api\Celebrations::forViewer($this->ctx($request), $days));
+    }
+
     // ------------------------------------------------------------------ dashboard
 
     public function dashboard(Request $request): JsonResponse
@@ -843,19 +851,28 @@ class WorkspaceController extends Controller
         $start = Carbon::parse("{$month}-01")->startOfMonth()->subDays(7)->toDateString();
         $end = Carbon::parse("{$month}-01")->endOfMonth()->addDays(7)->toDateString();
         $self = fn (Builder $q, string $col) => $ctx->isEmployee() ? $q->where($col, $ctx->user->id) : $q;
+        // Phase 2: each kind of event only while its feature is switched on (plan, platform, Settings → Features)
+        $on = fn (string $module) => \App\Api\Billing::planAllows($ctx->companyId, $module);
         $events = [];
 
-        foreach ($this->tenant(DB::table('holidays as t'), $ctx)->whereBetween('t.start_date', [$start, $end])->get() as $h) {
+        // Phase 2 #0005: an employee sees only the holidays mapped to them (legal entity / unit / branch / location)
+        $mine = $ctx->isEmployee() && \App\Api\Holidays::ready()
+            ? array_flip(array_map(fn ($h) => (int) $h->id, \App\Api\Holidays::applicable((int) $ctx->user->id, $start, $end, true)))
+            : null;
+        foreach (! $on('holidays') ? [] : $this->tenant(DB::table('holidays as t'), $ctx)->whereBetween('t.start_date', [$start, $end])->get() as $h) {
+            if ($mine !== null && ! isset($mine[(int) $h->id])) {
+                continue;
+            }
             $events[] = ['date' => $h->start_date, 'title' => $h->name, 'kind' => 'holiday', 'meta' => (string) $h->category];
         }
-        $leave = $self($this->tenant(DB::table('leave_applications as t'), $ctx), 't.employee_id')
+        $leave = ! $on('leave') ? [] : $self($this->tenant(DB::table('leave_applications as t'), $ctx), 't.employee_id')
             ->join('users as u', 'u.id', '=', 't.employee_id')->leftJoin('leave_types as lt', 'lt.id', '=', 't.leave_type_id')
             ->where('t.start_date', '<=', $end)->where('t.end_date', '>=', $start)->whereIn('t.status', ['approved', 'pending'])
             ->get(['t.start_date', 'u.name', 'lt.name as type', 't.total_days', 't.status']);
         foreach ($leave as $l) {
             $events[] = ['date' => $l->start_date, 'title' => "{$l->name} · {$l->type}", 'kind' => 'leave', 'meta' => "{$l->total_days} day(s) · {$l->status}"];
         }
-        if (! $ctx->isEmployee()) {
+        if (! $ctx->isEmployee() && $on('interviews')) {
             $interviews = $this->tenant(DB::table('interviews as t'), $ctx)->leftJoin('candidates as c', 'c.id', '=', 't.candidate_id')
                 ->whereBetween('t.scheduled_date', [$start, $end])->whereNull('t.deleted_at')
                 ->get(['t.scheduled_date', 't.scheduled_time', 'c.first_name', 'c.last_name', 't.round_name']);
@@ -863,12 +880,12 @@ class WorkspaceController extends Controller
                 $events[] = ['date' => $i->scheduled_date, 'title' => trim("{$i->first_name} {$i->last_name}"), 'kind' => 'interview', 'meta' => trim(substr((string) $i->scheduled_time, 0, 5) . ' ' . $i->round_name)];
             }
         }
-        $sessions = $this->tenant(DB::table('training_sessions as t'), $ctx)->leftJoin('training_programs as p', 'p.id', '=', 't.training_program_id')
+        $sessions = ! $on('trainingSessions') ? [] : $this->tenant(DB::table('training_sessions as t'), $ctx)->leftJoin('training_programs as p', 'p.id', '=', 't.training_program_id')
             ->whereBetween(DB::raw('t.start_date::date'), [$start, $end])->get(['t.start_date', 'p.name', 't.location']);
         foreach ($sessions as $s) {
             $events[] = ['date' => substr($s->start_date, 0, 10), 'title' => (string) $s->name, 'kind' => 'training', 'meta' => (string) $s->location];
         }
-        $meetings = $this->tenant(DB::table('meetings as t'), $ctx)->whereBetween('t.meeting_date', [$start, $end])
+        $meetings = ! $on('meetings') ? [] : $this->tenant(DB::table('meetings as t'), $ctx)->whereBetween('t.meeting_date', [$start, $end])
             ->get(['t.meeting_date', 't.title', 't.start_time']);
         foreach ($meetings as $m) {
             $events[] = ['date' => $m->meeting_date, 'title' => $m->title, 'kind' => 'meeting', 'meta' => substr((string) $m->start_time, 0, 5)];

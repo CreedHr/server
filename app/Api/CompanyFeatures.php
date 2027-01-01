@@ -255,44 +255,33 @@ class CompanyFeatures
     }
 
     /**
-     * users.access_scope / access_branch_ids / access_department_ids from the SPA labels
-     * ("Branch" + "Mumbai, Pune"). Unknown branch/department names are rejected.
+     * users.access_scope / access_values (+ the legacy branch / department columns) from the form:
+     * "Same as role" (follow the active role's level) or a level with its targets. Unknown names → 422.
      */
-    private static function scopeColumns(ModuleEngine $e, array $input): array
+    private static function scopeColumns(ModuleEngine $e, array $input, ?int $userId = null): array
     {
         if (! AccessScope::ready()) {
             return [];
         }
-        $row = [];
-        if (array_key_exists('accessScope', $input)) {
-            $value = F::normalize((string) ($input['accessScope'] ?? ''));
-            $level = $value === '' ? 'company' : null;
-            foreach (AccessScope::LEVELS as $key => $label) {
-                if ($value === $key || $value === F::normalize($label)) {
-                    $level = $key;
-                }
-            }
-            if ($level === null) {
-                throw ValidationException::withMessages(['accessScope' => 'Access scope must be one of: ' . implode(', ', AccessScope::LEVELS) . '.']);
-            }
-            $row['access_scope'] = $level === 'company' ? null : $level;
+        $targetKeys = array_column(AccessScope::TARGETS, 0);
+        if (! array_key_exists('accessScope', $input) && ! array_intersect_key($input, array_flip($targetKeys))) {
+            return [];
         }
-        foreach (['accessBranches' => ['branches', 'access_branch_ids'], 'accessDepartments' => ['departments', 'access_department_ids']] as $key => [$table, $column]) {
-            if (! array_key_exists($key, $input)) {
-                continue;
+        $levelInput = array_key_exists('accessScope', $input) ? $input['accessScope']
+            : ($userId ? (AccessScope::LEVELS[(string) DB::table('users')->where('id', $userId)->value('access_scope')] ?? null) : null);
+        $levelKey = null;
+        foreach (AccessScope::LEVELS as $k => $l) {
+            if (F::normalize((string) $levelInput) === F::normalize($l) || F::normalize((string) $levelInput) === $k) {
+                $levelKey = $k;
             }
-            $ids = [];
-            foreach (array_filter(array_map('trim', explode(',', (string) $input[$key])), 'strlen') as $name) {
-                $ids[] = $e->resolveRef(F::ref($table, 'id', 'r.name', false), $name, $key);
-            }
-            $row[$column] = $ids ? json_encode(array_values(array_unique($ids))) : null;
         }
-        $level = $row['access_scope'] ?? null;
-        if ($level === 'branch' && empty($row['access_branch_ids'])) {
-            throw ValidationException::withMessages(['accessBranches' => 'Choose at least one branch.']);
-        }
-        if ($level === 'department' && empty($row['access_department_ids'])) {
-            throw ValidationException::withMessages(['accessDepartments' => 'Choose at least one department.']);
+        $targets = $levelKey && isset(AccessScope::TARGETS[$levelKey]) ? ($input[AccessScope::TARGETS[$levelKey][0]] ?? null) : null;
+        [$level, $values] = AccessScope::parse($e->ctx, $levelInput === null ? null : (string) $levelInput, $targets, 'accessScope', true);
+        $row = ['access_scope' => $level,
+            'access_branch_ids' => $level === 'branch' ? json_encode($values) : null,
+            'access_department_ids' => $level === 'department' ? json_encode($values) : null];
+        if (AccessScope::roleReady()) {
+            $row['access_values'] = $values ? json_encode(array_values($values)) : null;
         }
 
         return $row;
@@ -446,15 +435,25 @@ class CompanyFeatures
             $defs[$key]['fields']['alsoEmployee'] = F::expr($hasProfile, null, true);
             if ($scopeReady) {
                 // data scope inside the company (AccessScope): who this account's HR rights cover
-                $defs[$key]['fields']['accessScope'] = F::expr("case t.access_scope when 'branch' then 'Branch' when 'department' then 'Department' when 'self' then 'Own records' else 'Company' end", null, true);
-                $defs[$key]['fields']['accessBranches'] = F::expr("(select string_agg(b.name, ', ' order by b.name) from branches b where t.access_branch_ids is not null and b.id::text in (select json_array_elements_text(t.access_branch_ids::json)))", null, true);
-                $defs[$key]['fields']['accessDepartments'] = F::expr("(select string_agg(d.name, ', ' order by d.name) from departments d where t.access_department_ids is not null and d.id::text in (select json_array_elements_text(t.access_department_ids::json)))", null, true);
+                $levelCase = "case t.access_scope" . implode('', array_map(fn ($k, $l) => " when '{$k}' then '{$l}'", array_keys(AccessScope::LEVELS), AccessScope::LEVELS)) . " else '" . AccessScope::SAME_AS_ROLE . "' end";
+                $defs[$key]['fields']['accessScope'] = F::expr($levelCase, null, true);
+                $vals = AccessScope::roleReady() ? 't.access_values' : 'null';
+                $in = fn (string $level, string $legacy) => "(t.access_scope = '{$level}' and coalesce({$vals}, {$legacy}) is not null and %s::text in (select json_array_elements_text(coalesce({$vals}, {$legacy})::json)))";
+                $defs[$key]['fields']['accessBranches'] = F::expr("(select string_agg(b.name, ', ' order by b.name) from branches b where " . sprintf($in('branch', 't.access_branch_ids'), 'b.id') . ')', null, true);
+                $defs[$key]['fields']['accessDepartments'] = F::expr("(select string_agg(d.name, ', ' order by d.name) from departments d where " . sprintf($in('department', 't.access_department_ids'), 'd.id') . ')', null, true);
+                if (AccessScope::roleReady()) {
+                    $defs[$key]['fields']['accessLegalEntities'] = F::expr("(select string_agg(x.name, ', ' order by x.name) from legal_entities x where " . sprintf($in('legal_entity', 'null'), 'x.id') . ')', null, true);
+                    $defs[$key]['fields']['accessBusinessUnits'] = F::expr("(select string_agg(x.name, ', ' order by x.name) from business_units x where " . sprintf($in('business_unit', 'null'), 'x.id') . ')', null, true);
+                    $defs[$key]['fields']['accessEmployees'] = F::expr("(select string_agg(x.name, ', ' order by x.name) from users x where " . sprintf($in('employees', 'null'), 'x.id') . ')', null, true);
+                    $defs[$key]['fields']['accessLocations'] = F::expr("(case when t.access_scope = 'location' and t.access_values is not null then (select string_agg(v, ', ' order by v) from json_array_elements_text(t.access_values::json) v) end)", null, true);
+                }
             }
             // Form Fields page: company-specific labels / required / disabled + custom fields
             $defs[$key]['formConfig'] = [
                 'labels' => ['name' => 'Name', 'email' => 'Email', 'role' => 'Primary role', 'additionalRoles' => 'Additional roles',
-                    'alsoEmployee' => 'Also an employee', 'accessScope' => 'Data access scope', 'accessBranches' => 'Branches in scope',
-                    'accessDepartments' => 'Departments in scope'],
+                    'alsoEmployee' => 'Also an employee', 'accessScope' => 'Data access level', 'accessBranches' => 'Branches in scope',
+                    'accessDepartments' => 'Departments in scope', 'accessLegalEntities' => 'Legal entities in scope', 'accessBusinessUnits' => 'Business units in scope',
+                    'accessLocations' => 'Locations in scope', 'accessEmployees' => 'Employees in scope'],
                 'locked' => ['name', 'email', 'role'],
                 'required' => ['name', 'email', 'role'],
                 'extra' => ['role' => 'Primary role'],
@@ -491,12 +490,16 @@ class CompanyFeatures
         ];
         if ($scopeReady) {
             array_splice($userForm, count($userForm) - 2, 0, [
-                F::field('accessScope', 'Data access scope', 'select', [
-                    'options' => array_values(AccessScope::LEVELS), 'default' => 'Company',
-                    'help' => 'Which employees this account\'s HR permissions cover. Company owners always see everything.',
+                F::field('accessScope', 'Data access level', 'select', [
+                    'options' => array_merge([AccessScope::SAME_AS_ROLE], array_values(AccessScope::LEVELS)), 'default' => AccessScope::SAME_AS_ROLE,
+                    'help' => 'Whose records this account\'s permissions cover. "Same as role" follows the level set on the role (Roles & Permissions). Company owners always see everything.',
                 ]),
-                F::field('accessBranches', 'Branches in scope', 'multiselect', ['options' => self::labels('branches'), 'showIf' => ['accessScope' => 'Branch']]),
-                F::field('accessDepartments', 'Departments in scope', 'multiselect', ['options' => self::labels('departments'), 'showIf' => ['accessScope' => 'Department']]),
+                F::field('accessLegalEntities', 'Legal entities in scope', 'multiselect', ['options' => fn (ModuleEngine $e) => AccessScope::options($e->ctx, 'legal_entity'), 'showIf' => ['accessScope' => AccessScope::LEVELS['legal_entity']]]),
+                F::field('accessBusinessUnits', 'Business units in scope', 'multiselect', ['options' => fn (ModuleEngine $e) => AccessScope::options($e->ctx, 'business_unit'), 'showIf' => ['accessScope' => AccessScope::LEVELS['business_unit']]]),
+                F::field('accessBranches', 'Branches in scope', 'multiselect', ['options' => fn (ModuleEngine $e) => AccessScope::options($e->ctx, 'branch'), 'showIf' => ['accessScope' => AccessScope::LEVELS['branch']]]),
+                F::field('accessDepartments', 'Departments in scope', 'multiselect', ['options' => fn (ModuleEngine $e) => AccessScope::options($e->ctx, 'department'), 'showIf' => ['accessScope' => AccessScope::LEVELS['department']]]),
+                F::field('accessLocations', 'Locations in scope', 'multiselect', ['options' => fn (ModuleEngine $e) => AccessScope::options($e->ctx, 'location'), 'showIf' => ['accessScope' => AccessScope::LEVELS['location']]]),
+                F::field('accessEmployees', 'Employees in scope', 'multiselect', ['options' => fn (ModuleEngine $e) => AccessScope::options($e->ctx, 'employees'), 'showIf' => ['accessScope' => AccessScope::LEVELS['employees']]]),
             ]);
         }
         $userCreate = function (array $input, ModuleEngine $e): int {
@@ -549,7 +552,7 @@ class CompanyFeatures
         };
         $userUpdate = function (int $id, array $input, ModuleEngine $e): void {
             self::guardAccount($e, $id);
-            $row = self::scopeColumns($e, $input);
+            $row = self::scopeColumns($e, $input, $id);
             if ($row && $id === $e->ctx->user->id && ! $e->ctx->isSuperAdmin() && $e->ctx->tier !== 'company') {
                 throw ValidationException::withMessages(['accessScope' => 'You cannot change your own access scope.']);
             }

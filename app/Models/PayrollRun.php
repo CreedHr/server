@@ -127,6 +127,8 @@ class PayrollRun extends BaseModel
             ->where('start_date', '<=', $end->toDateString())
             ->whereRaw('coalesce(end_date, start_date) >= ?', [$this->pay_period_start->toDateString()])
             ->get(['start_date', 'end_date']);
+        // Phase 2 #0005: only holidays mapped to this employee (legal entity / unit / branch / location)
+        $holidaySet = \App\Api\Holidays::ready() ? \App\Api\Holidays::forUser((int) $employeeId, $this->pay_period_start->toDateString(), $end->toDateString()) : null;
         $leaves = \App\Models\LeaveApplication::where('employee_id', $employeeId)->where('status', 'approved')
             ->where('start_date', '<=', $end->toDateString())->where('end_date', '>=', $this->pay_period_start->toDateString())
             ->get(['start_date', 'end_date']);
@@ -144,7 +146,8 @@ class PayrollRun extends BaseModel
         $count = 0;
         for ($d = $this->pay_period_start->copy(); $d->lte($end); $d->addDay()) {
             $day = $d->toDateString();
-            if (! $d->isWeekend() && ! isset($marked[$day]) && ! $covered($day, $holidays) && ! $covered($day, $leaves)) {
+            $holiday = $holidaySet !== null ? isset($holidaySet[$day]) : $covered($day, $holidays);
+            if (! $d->isWeekend() && ! isset($marked[$day]) && ! $holiday && ! $covered($day, $leaves)) {
                 $count++;
             }
         }

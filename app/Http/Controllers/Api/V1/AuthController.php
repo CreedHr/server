@@ -25,14 +25,25 @@ class AuthController extends Controller
     /** POST /api/v1/auth/login  { email, password, device? } → { token, ...me } */
     public function login(Request $request): JsonResponse
     {
+        // Phase 2 (rows 139/140): sign in with email, employee ID or registered mobile number.
+        // `login` is the identifier; `email` is still accepted from older clients.
         $data = $request->validate([
-            'email' => 'required|email',
+            'login' => 'nullable|string|max:255',
+            'email' => 'nullable|string|max:255',
             'password' => 'required|string',
             'device' => 'nullable|string|max:100',
         ]);
-
-        $throttle = 'login:' . strtolower($data['email']) . '|' . $request->ip();
-        $user = User::whereRaw('lower(email) = lower(?)', [$data['email']])->first();
+        $identifier = trim((string) ($data['login'] ?? $data['email'] ?? ''));
+        if ($identifier === '') {
+            throw ValidationException::withMessages(['email' => 'Enter your email, employee ID or mobile number.']);
+        }
+        $found = \App\Api\LoginOtp::resolve($identifier);
+        if ($found['ambiguous']) {
+            throw ValidationException::withMessages(['email' => 'This mobile number is registered to more than one account. Sign in with your email or employee ID instead.']);
+        }
+        $user = $found['user'];
+        // one limit per account, whichever identifier is used (no bypass by switching email ↔ employee ID)
+        $throttle = 'login:' . ($user ? 'u' . $user->id : strtolower($identifier)) . '|' . $request->ip();
         // failed-attempt limit comes from the account's company (Security settings, default 5)
         $companyId = $user ? ActiveRole::companyId($user) : null;
         $maxAttempts = PasswordPolicy::get($companyId)['loginMaxAttempts'];
@@ -54,6 +65,15 @@ class AuthController extends Controller
         }
         RateLimiter::clear($throttle);
 
+        return $this->completeLogin($user, $data['device'] ?? null, $companyId, $found['method']);
+    }
+
+    /**
+     * Account checks every successful sign-in passes (password or one-time code), then the token.
+     * Phase 2: shared by login() and otpVerify() so both apply exactly the same rules.
+     */
+    private function completeLogin(User $user, ?string $device, ?int $companyId, string $method): JsonResponse
+    {
         // Employment status (on_leave, probation) is not an account status: only a blocked
         // account is refused here.
         if (in_array(strtolower((string) ($user->status ?? 'active')), ['inactive', 'suspended', 'disabled'], true)) {
@@ -71,7 +91,7 @@ class AuthController extends Controller
             throw ValidationException::withMessages(['email' => 'Login is disabled for this account.']);
         }
 
-        $newToken = $user->createToken($data['device'] ?? 'spa');
+        $newToken = $user->createToken($device ?: 'spa');
         // keep the role the person last used (per-user preference), without moving other sessions
         ActiveRole::primeSession($user, $newToken->accessToken);
         $token = $newToken->plainTextToken;
@@ -79,9 +99,43 @@ class AuthController extends Controller
         if (\Illuminate\Support\Facades\Schema::hasColumn('users', 'last_login_at')) {
             $user->forceFill(['last_login_at' => now()])->saveQuietly();
         }
-        AuditLog::record('login', 'auth', $user->id, 'Signed in' . (! empty($data['device']) ? " ({$data['device']})" : ''), [], $user, $companyId);
+        $how = ['email' => 'email', 'employee_id' => 'employee ID', 'mobile' => 'mobile number', 'otp' => 'one-time code (SMS)'][$method] ?? $method;
+        AuditLog::record('login', 'auth', $user->id, "Signed in with {$how}" . (! empty($device) ? " ({$device})" : ''), [], $user, $companyId);
 
         return response()->json(['token' => $token] + self::payloadFor($user));
+    }
+
+    /** POST /api/v1/auth/otp/send { mobile } — text a one-time sign-in code to a registered mobile (Phase 2, row 140). */
+    public function otpSend(Request $request): JsonResponse
+    {
+        $data = $request->validate(['mobile' => 'required|string|max:32']);
+        if (! \App\Api\LoginOtp::ready()) {
+            throw new HttpException(503, 'Sign-in by one-time code is not installed yet. Run the database migrations.');
+        }
+
+        return response()->json(\App\Api\LoginOtp::send($data['mobile'], $request->ip()));
+    }
+
+    /** POST /api/v1/auth/otp/verify { mobile, otp, device? } → { token, ...me } — passwordless sign-in (Phase 2, row 140). */
+    public function otpVerify(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'mobile' => 'required|string|max:32',
+            'otp' => 'required|string|max:12',
+            'device' => 'nullable|string|max:100',
+        ]);
+        if (! \App\Api\LoginOtp::ready()) {
+            throw new HttpException(503, 'Sign-in by one-time code is not installed yet. Run the database migrations.');
+        }
+        $limiter = 'otp-verify:' . \App\Api\LoginOtp::phoneKey($data['mobile']) . '|' . $request->ip();
+        if (RateLimiter::tooManyAttempts($limiter, 10)) {
+            throw ValidationException::withMessages(['otp' => 'Too many attempts. Try again in ' . RateLimiter::availableIn($limiter) . ' seconds.']);
+        }
+        RateLimiter::hit($limiter, 600);
+        $user = \App\Api\LoginOtp::verify($data['mobile'], $data['otp']);
+        RateLimiter::clear($limiter);
+
+        return $this->completeLogin($user, $data['device'] ?? null, ActiveRole::companyId($user), 'otp');
     }
 
     /**

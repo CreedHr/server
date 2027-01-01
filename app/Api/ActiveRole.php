@@ -50,12 +50,55 @@ class ActiveRole
             if ($token && method_exists($token, 'getAttribute')) {
                 $session = $token->getAttribute('active_role');
                 if ($session) {
-                    return (string) $session;
+                    // Phase 2 row 142: a role the administrator has since removed (or a primary
+                    // role that changed) must stop working at once, not at the next sign-in.
+                    return self::stillHeld($user, (string) $session) ? (string) $session : null;
                 }
             }
         }
 
-        return $saved;
+        return $saved !== null && self::stillHeld($user, (string) $saved) ? (string) $saved : null;
+    }
+
+    /** @var \WeakMap<User, array<string, bool>>|null per-request memo of stillHeld() */
+    private static ?\WeakMap $held = null;
+
+    /**
+     * Is this role still one the account may act as? Its home role (users.type) always is; any
+     * other role needs a current model_has_roles row in the user's own company, and the Employee
+     * role also needs an employee profile. Company / super admin are never borrowed.
+     */
+    public static function stillHeld(User $user, string $role): bool
+    {
+        $role = trim($role);
+        $type = (string) $user->type;
+        if ($role === '' || $role === $type) {
+            return $role !== '';
+        }
+        if (in_array($role, ['company', 'superadmin', 'super admin'], true)) {
+            return false;
+        }
+
+        self::$held ??= new \WeakMap();
+        $memo = self::$held[$user] ?? [];
+        if (! array_key_exists($role, $memo)) {
+            $ok = self::assigned($user)->contains(fn ($r) => (string) $r->name === $role);
+            if ($ok && $role === self::EMPLOYEE) {
+                $ok = self::hasEmployeeProfile($user);
+            }
+            $memo[$role] = $ok;
+            self::$held[$user] = $memo;
+        }
+
+        return $memo[$role];
+    }
+
+    /** Forget memoised role checks for a user (after their roles were changed in this request). */
+    public static function forget(User $user): void
+    {
+        if (self::$held !== null) {
+            unset(self::$held[$user]);
+        }
     }
 
     /** API tier for a role name (same mapping the API used for users.type). */

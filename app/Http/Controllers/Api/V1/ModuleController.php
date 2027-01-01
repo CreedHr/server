@@ -30,6 +30,8 @@ class ModuleController extends Controller
     public function index(Request $request): JsonResponse
     {
         $ctx = new ApiContext($request->user());
+        // Phase 2: apply due effective-dated changes even if the server's scheduler isn't running
+        \App\Api\EffectiveDating::applyDueThrottled($ctx->companyId);
         $out = [];
         foreach (ModuleRegistry::keys() as $key) {
             $engine = new ModuleEngine($ctx, $key, ModuleRegistry::get($key));
@@ -39,6 +41,7 @@ class ModuleController extends Controller
                 'read' => $engine->allows('read'),
                 'update' => $engine->allows('update'),
                 'delete' => $engine->allows('delete'),
+                'export' => $engine->canExport(),
             ];
         }
 
@@ -73,9 +76,17 @@ class ModuleController extends Controller
         // clock in / out card: only for accounts with a real employee profile the server can
         // record attendance against (the active role decides which permission set applies)
         $pages['clock'] = $ctx->hasEmployeeProfile()
-            && (! $ctx->isEmployee() || $ctx->can(\App\Api\PermissionMap::CLOCK));
+            && (! $ctx->isEmployee() || $ctx->can(\App\Api\PermissionMap::CLOCK))
+            && \App\Api\Features::groupEnabled($ctx->companyId, 'attendance'); // Phase 2: feature switches
+        // Phase 2: Settings → Features (company owner, or a role with manage-settings); never in a support session
+        $pages['features'] = ! $ctx->isSuperAdmin() && ! $ctx->support && $ctx->companyId !== null
+            && ($ctx->tier === 'company' || ($ctx->isStaff() && $ctx->can('manage-settings')));
 
-        return response()->json(['modules' => $out, 'pages' => $pages]);
+        // Phase 2 (row 141): employee-wise request history (owner: everyone, staff: their scope, employee: own)
+        $pages['requestHistory'] = \App\Api\RequestHistory::ready() && \App\Api\RequestHistory::pageAllowed($ctx);
+
+        // group => on/off for this company, so the SPA can hide dashboard widgets of switched-off features
+        return response()->json(['modules' => $out, 'pages' => $pages, 'features' => \App\Api\Features::map($ctx->companyId)]);
     }
 
     public function list(Request $request, string $module): JsonResponse
@@ -85,6 +96,20 @@ class ModuleController extends Controller
 
         return response()->json($engine->list($request->only(['search', 'status', 'page', 'pageSize', 'sortBy', 'sortDir', 'dateFrom', 'dateTo',
             'employeeUserId', 'parentId'])));
+    }
+
+    /** GET /modules/{module}/export — CSV of the filtered list (Phase 2 row 146: needs the role's Export right). */
+    public function export(Request $request, string $module)
+    {
+        $engine = $this->engine($request, $module);
+        if (! $engine->canExport()) {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(403, 'You are not allowed to export ' . $engine->def['title'] . '.');
+        }
+        [$csv, $count] = $engine->exportCsv($request->only(['search', 'status', 'sortBy', 'sortDir', 'dateFrom', 'dateTo', 'employeeUserId', 'parentId']));
+        \App\Api\AuditLog::record('export', $module, null, "Exported {$count} " . $engine->def['title'] . ' record(s)', [], $engine->ctx->user, $engine->ctx->companyId);
+        $name = \Illuminate\Support\Str::slug($engine->def['title']) . '-' . now()->format('Y-m-d') . '.csv';
+
+        return response($csv, 200, ['Content-Type' => 'text/csv; charset=UTF-8', 'Content-Disposition' => "attachment; filename=\"{$name}\""]);
     }
 
     public function meta(Request $request, string $module): JsonResponse
@@ -101,6 +126,44 @@ class ModuleController extends Controller
         $engine->authorize('read');
 
         return response()->json($engine->find($id));
+    }
+
+    /** GET /modules/{module}/{id}/schedule — scheduled changes, applied changes and past versions (Phase 2). */
+    public function schedule(Request $request, string $module, int $id): JsonResponse
+    {
+        $engine = $this->engine($request, $module);
+        $engine->authorize('read');
+        if (empty($engine->def['effectiveDated'])) {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(404, "{$engine->def['title']} has no effective-dated changes.");
+        }
+        $engine->find($id); // scope + existence check
+
+        return response()->json(\App\Api\EffectiveDating::timeline($engine, $id));
+    }
+
+    /** POST /modules/{module}/{id}/versions/{versionId}/restore — an earlier version's values become the next version (row 138). */
+    public function restoreVersion(Request $request, string $module, int $id, int $versionId): JsonResponse
+    {
+        $engine = $this->engine($request, $module);
+        $engine->authorize('update');
+        \App\Api\SupportAccess::deny($engine->ctx, 'restore configuration versions');
+        if (empty($engine->def['effectiveDated'])) {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(404, "{$engine->def['title']} is not versioned.");
+        }
+        $engine->find($id); // scope + existence check
+        \Illuminate\Support\Facades\DB::transaction(fn () => \App\Api\EffectiveDating::restore($engine, $id, $versionId));
+
+        return response()->json(['message' => 'Version restored as a new version.', 'record' => $engine->find($id)]);
+    }
+
+    /** DELETE /config-changes/{id} — cancel a scheduled change before its date (Phase 2). */
+    public function cancelChange(Request $request, int $id): JsonResponse
+    {
+        $ctx = new ApiContext($request->user());
+        \App\Api\SupportAccess::deny($ctx, 'cancel scheduled changes');
+        \App\Api\EffectiveDating::cancel($id, $ctx);
+
+        return response()->json(['message' => 'Scheduled change cancelled.']);
     }
 
     public function store(Request $request, string $module): JsonResponse

@@ -100,6 +100,7 @@ class OnboardingPortalController extends Controller
                 'joiningDate' => $offer->start_date, 'expires' => $offer->expiration_date, 'benefits' => $offer->benefits,
                 'status' => $case->offer_accepted_at ? 'Accepted' : ($case->offer_declined_at ? 'Declined' : 'Awaiting your response'),
                 'acceptedAs' => $case->offer_ack_name,
+                'letter' => \App\Api\OfferLetter::stored($offer) !== null,
             ] : null,
             'tasks' => $tasks->map(fn ($t) => [
                 'id' => (string) $t->id, 'title' => $t->title, 'description' => $t->description, 'type' => $t->task_type, 'required' => (bool) $t->is_required,
@@ -325,6 +326,42 @@ class OnboardingPortalController extends Controller
     }
 
     /** HR: download a joiner's uploaded file (authenticated). */
+    /**
+     * GET /offers/{id}/offer-letter — HR: the letter sent with the offer, or (before release) a preview
+     * marked DRAFT with any missing values highlighted. Phase 2 row 143.
+     */
+    public function offerLetter(Request $request, int $id)
+    {
+        $ctx = new ApiContext($request->user());
+        if ($ctx->isSuperAdmin()) {
+            throw new HttpException(403, 'Offer letters belong to the client.');
+        }
+        $engine = new ModuleEngine($ctx, 'offers', ModuleRegistry::get('offers'));
+        $engine->authorize('read');
+        $engine->find($id);
+        $offer = DB::table('offers')->find($id);
+        $name = \App\Api\OfferLetter::fileName($offer);
+        if ($stored = \App\Api\OfferLetter::stored($offer)) {
+            return Storage::disk($stored[0])->download($stored[1], $name, ['Content-Type' => 'application/pdf']);
+        }
+        $pdf = \App\Api\OfferLetter::pdf($offer, (int) $ctx->companyId, [], true);
+
+        return response($pdf, 200, ['Content-Type' => 'application/pdf', 'Content-Disposition' => 'attachment; filename="' . $name . '"']);
+    }
+
+    /** GET /public/onboarding/{token}/offer-letter — the candidate's own offer letter. */
+    public function portalOfferLetter(string $token)
+    {
+        $case = $this->caseFor($token);
+        $offer = $case->offer_id ? DB::table('offers')->find($case->offer_id) : null;
+        $stored = $offer ? \App\Api\OfferLetter::stored($offer) : null;
+        if (! $stored) {
+            throw new HttpException(404, 'There is no offer letter for this link.');
+        }
+
+        return Storage::disk($stored[0])->download($stored[1], \App\Api\OfferLetter::fileName($offer), ['Content-Type' => 'application/pdf']);
+    }
+
     public function download(Request $request, int $id)
     {
         $ctx = new ApiContext($request->user());

@@ -49,7 +49,7 @@ class LeaveRules
         $emp = (int) ($row['employee_id'] ?? $cur->employee_id ?? $e->ctx->user->id);
 
         if ($type === 'full') {
-            $days = self::workingDays($start, $end, $e);
+            $days = self::workingDays($start, $end, $e, $emp);
             if ($days <= 0) {
                 self::fail('from', 'The selected dates are weekends or company holidays, so there are no working days to take off.');
             }
@@ -69,7 +69,7 @@ class LeaveRules
             if ($minutes > self::SHORT_MAX_HOURS * 60) {
                 self::fail('endTime', 'A short leave can be at most ' . self::SHORT_MAX_HOURS . ' hours. Apply for a half day instead.');
             }
-            self::assertWorkingDay($start, $e);
+            self::assertWorkingDay($start, $e, $emp);
             $month = Carbon::parse($start);
             $used = DB::table('leave_applications')->where('employee_id', $emp)->where('day_type', 'short')
                 ->whereIn('status', self::OPEN)->when($id, fn ($q) => $q->where('id', '!=', $id))
@@ -80,7 +80,7 @@ class LeaveRules
             }
             $row['total_days'] = 0;
         } else {
-            self::assertWorkingDay($start, $e);
+            self::assertWorkingDay($start, $e, $emp);
             $row['total_days'] = 0.5;
             $row['start_time'] = null;
             $row['end_time'] = null;
@@ -141,11 +141,11 @@ class LeaveRules
         if ($end < $start) {
             self::fail('days', 'The end date must be on or after the start date.');
         }
-        $days = self::workingDays($start, $end, $e);
+        $emp = (int) ($row['employee_id'] ?? $cur->employee_id ?? $e->ctx->user->id);
+        $days = self::workingDays($start, $end, $e, $emp);
         if ($days <= 0) {
             self::fail('date', 'The selected dates are weekends or company holidays.');
         }
-        $emp = (int) ($row['employee_id'] ?? $cur->employee_id ?? $e->ctx->user->id);
         $clash = DB::table('wfh_application')->where('employee_id', $emp)->whereIn('status', self::OPEN)
             ->when($id, fn ($q) => $q->where('id', '!=', $id))
             ->where('start_date', '<=', $end)->where('end_date', '>=', $start)->first(['status']);
@@ -205,9 +205,9 @@ class LeaveRules
     // ------------------------------------------------------------------ helpers
 
     /** Working days in [start, end]: weekends and the company's holidays are skipped. */
-    public static function workingDays(string $start, string $end, ModuleEngine $e): int
+    public static function workingDays(string $start, string $end, ModuleEngine $e, ?int $emp = null): int
     {
-        $holidays = self::holidaySet($start, $end, $e);
+        $holidays = self::holidaySet($start, $end, $e, $emp);
         $count = 0;
         for ($d = Carbon::parse($start); $d->lte(Carbon::parse($end)); $d->addDay()) {
             if (! $d->isWeekend() && ! isset($holidays[$d->toDateString()])) {
@@ -218,15 +218,19 @@ class LeaveRules
         return $count;
     }
 
-    private static function assertWorkingDay(string $date, ModuleEngine $e): void
+    private static function assertWorkingDay(string $date, ModuleEngine $e, ?int $emp = null): void
     {
-        if (self::workingDays($date, $date, $e) === 0) {
+        if (self::workingDays($date, $date, $e, $emp) === 0) {
             self::fail('from', Carbon::parse($date)->isWeekend() ? 'That date is a weekend.' : 'That date is a company holiday.');
         }
     }
 
-    private static function holidaySet(string $start, string $end, ModuleEngine $e): array
+    private static function holidaySet(string $start, string $end, ModuleEngine $e, ?int $emp = null): array
     {
+        // Phase 2 #0005: only the holidays mapped to this employee (optional holidays are working days)
+        if ($emp && Holidays::ready()) {
+            return array_fill_keys(array_keys(Holidays::forUser($emp, $start, $end)), true);
+        }
         $set = [];
         $rows = DB::table('holidays')->whereIn('created_by', $e->ctx->companyUserIds)
             ->where('start_date', '<=', $end)

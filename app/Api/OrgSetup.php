@@ -76,7 +76,8 @@ class OrgSetup
             'branches' => $count('branches', 'legal_entity_id'),
         ], [
             'derive' => fn (array $row, array $input, bool $creating, ModuleEngine $e, ?int $id = null) => self::validateEntity($row, $id),
-            'protect' => ['branches' => 'legal_entity_id'],
+            // Phase 2 #0009: business units belong to a legal entity too
+            'protect' => ['branches' => 'legal_entity_id', 'business_units' => 'legal_entity_id'],
         ]);
         $defs['legalEntities']['formConfig']['labels'] = [
             'name' => 'Display name', 'code' => 'Code', 'legalName' => 'Registered legal name', 'entityType' => 'Entity type',
@@ -125,7 +126,12 @@ class OrgSetup
         $defs['businessUnits'] = $simple('Business Units', 'business_units', [
             'name' => F::col('name'),
             'code' => F::col('code', null, ['upper' => true]),
+            // Phase 2 #0009: the legal entity the unit belongs to (mandatory, see derive)
+            'legalEntity' => F::ref('legal_entities', 'legal_entity_id', 'r.name', false),
             'head' => F::user('head_id'),
+            // Phase 2 #0010: the branches the unit applies to (business_unit_branch)
+            'branchList' => F::expr("(select string_agg(b.name, ', ' order by b.name) from business_unit_branch x join branches b on b.id = x.branch_id where x.business_unit_id = t.id)", null, true)
+                + ['options' => self::labels('branches')],
             'departments' => $count('departments', 'business_unit_id'),
             // Phase 2 #0008: map departments from the unit's own form (departments.business_unit_id)
             'departmentList' => F::expr("(select string_agg(d.name, ', ' order by d.name) from departments d where d.business_unit_id = t.id)", null, true)
@@ -133,12 +139,24 @@ class OrgSetup
             'description' => F::col('description'),
         ], [
             'protect' => ['departments' => 'business_unit_id'],
-            'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e) {
+            'derive' => function (array $row, array $input, bool $creating, ModuleEngine $e, ?int $id = null) {
+                self::requireBusinessUnitEntity($row, $creating, $id);
                 self::businessUnitDepartmentIds($input, $e); // unknown names → 422 before anything is written
+                self::businessUnitBranchIds($row, $input, $e, $id); // unknown / other-entity branches → 422
 
                 return $row;
             },
             'afterSave' => function (int $id, array $input, bool $creating, ModuleEngine $e) {
+                $branchIds = self::businessUnitBranchIds([], $input, $e, $id, false);
+                if ($branchIds !== null) { // field sent: the list becomes exactly the ticked branches
+                    DB::table('business_unit_branch')->where('business_unit_id', $id)->whereNotIn('branch_id', $branchIds ?: [0])->delete();
+                    $have = DB::table('business_unit_branch')->where('business_unit_id', $id)->pluck('branch_id')->map(fn ($v) => (int) $v)->all();
+                    $now = now();
+                    $new = array_map(fn ($b) => ['business_unit_id' => $id, 'branch_id' => $b, 'created_at' => $now, 'updated_at' => $now], array_values(array_diff($branchIds, $have)));
+                    if ($new) {
+                        DB::table('business_unit_branch')->insert($new);
+                    }
+                }
                 $ids = self::businessUnitDepartmentIds($input, $e);
                 if ($ids === null) {
                     return; // field not sent: leave the mapping alone
@@ -152,6 +170,19 @@ class OrgSetup
             },
         ]);
         $defs['businessUnits']['formConfig']['labels']['departmentList'] = 'Departments';
+        $defs['businessUnits']['formConfig']['labels']['branchList'] = 'Applicable branches';
+        if (! SchemaCache::hasTable('business_unit_branch')) { // before the #0010 migration
+            unset($defs['businessUnits']['fields']['branchList'], $defs['businessUnits']['formConfig']['labels']['branchList']);
+        }
+        if (SchemaCache::hasColumn('business_units', 'legal_entity_id')) {
+            $defs['businessUnits']['formConfig']['labels']['legalEntity'] = 'Legal entity';
+            // always shown and required; a company can't switch it off on Form Fields
+            $defs['businessUnits']['formConfig']['locked'][] = 'legalEntity';
+            $defs['businessUnits']['formConfig']['required'][] = 'legalEntity';
+        } else { // before the #0009 migration
+            unset($defs['businessUnits']['fields']['legalEntity'], $defs['businessUnits']['formConfig']['labels']['legalEntity']);
+            $defs['legalEntities']['protect'] = ['branches' => 'legal_entity_id'];
+        }
 
         $defs['costCentres'] = $simple('Cost Centres', 'cost_centers', [
             'name' => F::col('name'),
@@ -309,6 +340,28 @@ class OrgSetup
     }
 
     /** Built-in configurable fields = every writable field, labelled from its key; name always required. */
+    /**
+     * Phase 2 #0009: a business unit must name its legal entity. Required on create, can't be
+     * cleared on edit, and a unit saved before this rule (no entity) must get one on its next edit.
+     */
+    private static function requireBusinessUnitEntity(array $row, bool $creating, ?int $id): void
+    {
+        if (! SchemaCache::hasColumn('business_units', 'legal_entity_id')) {
+            return; // migration not run yet
+        }
+        $message = 'Choose the legal entity this business unit belongs to.';
+        if (array_key_exists('legal_entity_id', $row)) {
+            if (empty($row['legal_entity_id'])) {
+                throw ValidationException::withMessages(['legalEntity' => $message]);
+            }
+
+            return;
+        }
+        if ($creating || ($id && ! DB::table('business_units')->where('id', $id)->value('legal_entity_id'))) {
+            throw ValidationException::withMessages(['legalEntity' => $message]);
+        }
+    }
+
     private static function formConfig(array $fields): array
     {
         $labels = [];
@@ -506,6 +559,62 @@ class OrgSetup
         }
 
         return $found->pluck('id')->map(fn ($v) => (int) $v)->values()->all();
+    }
+
+    /**
+     * Phase 2 #0010: branch ids for the unit's "Applicable branches" (null = field not sent).
+     * Unknown names → 422. With $validate, every branch must belong to the unit's legal entity
+     * (branches without a legal entity are accepted), and changing the unit's legal entity is
+     * refused while branches of the old entity are still mapped.
+     */
+    private static function businessUnitBranchIds(array $row, array $input, ModuleEngine $e, ?int $id, bool $validate = true): ?array
+    {
+        if (! SchemaCache::hasTable('business_unit_branch')) {
+            return null;
+        }
+        $sent = array_key_exists('branchList', $input);
+        $ids = null;
+        $branches = collect();
+        if ($sent) {
+            $names = array_values(array_unique(array_filter(array_map('trim', explode(',', (string) $input['branchList'])), 'strlen')));
+            if ($names) {
+                $q = DB::table('branches as r');
+                $e->applyTenantScope($q, 'branches', 'r');
+                $branches = $q->whereIn(DB::raw('lower(r.name)'), array_map('mb_strtolower', $names))->get(['r.id', 'r.name', 'r.legal_entity_id']);
+                $known = $branches->map(fn ($b) => mb_strtolower($b->name))->all();
+                $missing = array_filter($names, fn ($n) => ! in_array(mb_strtolower($n), $known, true));
+                if ($missing) {
+                    throw ValidationException::withMessages(['branchList' => 'Unknown branch: ' . implode(', ', $missing) . '.']);
+                }
+            }
+            $ids = $branches->pluck('id')->map(fn ($v) => (int) $v)->unique()->values()->all();
+        }
+        if (! $validate || ! SchemaCache::hasColumn('business_units', 'legal_entity_id')) {
+            return $ids;
+        }
+        $entity = array_key_exists('legal_entity_id', $row) ? $row['legal_entity_id']
+            : ($id ? DB::table('business_units')->where('id', $id)->value('legal_entity_id') : null);
+        if (! $entity) {
+            return $ids; // the legal entity rule (#0009) reports this
+        }
+        if (! $sent) {
+            if (! $id || ! array_key_exists('legal_entity_id', $row)) {
+                return null;
+            }
+            // legal entity changed: the branches already mapped must still fit
+            $branches = DB::table('business_unit_branch as x')->join('branches as b', 'b.id', '=', 'x.branch_id')
+                ->where('x.business_unit_id', $id)->get(['b.name', 'b.legal_entity_id']);
+        }
+        $wrong = $branches->filter(fn ($b) => $b->legal_entity_id && (int) $b->legal_entity_id !== (int) $entity)->pluck('name')->sort()->values()->all();
+        if ($wrong) {
+            $entityName = DB::table('legal_entities')->where('id', $entity)->value('name');
+            throw ValidationException::withMessages(['branchList' => sprintf(
+                '%s %s not under %s. Pick branches of the unit\'s legal entity.',
+                implode(', ', $wrong), count($wrong) === 1 ? 'is' : 'are', $entityName
+            )]);
+        }
+
+        return $ids;
     }
 
     /** Option labels of a tenant-scoped table (optionally only active rows). */

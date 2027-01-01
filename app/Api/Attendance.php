@@ -47,22 +47,30 @@ class Attendance
         }
     }
 
-    /** Roster shift of the day, else the employee's default shift. */
+    /**
+     * Roster shift of the day, else the employee's default shift — with the shift's timings as they
+     * were ON that date (Phase 2 effective dates: a later edit never rewrites past days).
+     */
     public static function shiftFor(int $userId, string $date): ?object
     {
         $id = DB::table('shift_rosters')->where('employee_id', $userId)->where('roster_date', $date)->value('shift_id')
             ?? DB::table('employees')->where('user_id', $userId)->value('shift_id');
 
-        return $id ? DB::table('shifts')->find($id) : null;
+        return $id ? EffectiveDating::asOf('shifts', (int) $id, $date) : null;
     }
 
-    /** The employee's attendance policy, else the company's first active one, else defaults. */
-    public static function policyFor(int $userId): object
+    /**
+     * The employee's attendance policy, else the company's first active one, else defaults.
+     * With $date, the policy's rules as they were on that date (Phase 2 effective dates).
+     */
+    public static function policyFor(int $userId, ?string $date = null): object
     {
         $id = DB::table('employees')->where('user_id', $userId)->value('attendance_policy_id');
         $companyUsers = DB::table('users')->where('id', self::companyOf($userId))->orWhere('created_by', self::companyOf($userId))->pluck('id');
-        $policy = $id ? DB::table('attendance_policies')->find($id)
-            : DB::table('attendance_policies')->whereIn('created_by', $companyUsers)->where('status', 'active')->orderBy('id')->first();
+        if (! $id) {
+            $id = DB::table('attendance_policies')->whereIn('created_by', $companyUsers)->where('status', 'active')->orderBy('id')->value('id');
+        }
+        $policy = $id ? EffectiveDating::asOf('attendance_policies', (int) $id, $date) : null;
 
         return $policy ?? (object) ['geofence_mode' => 'off', 'half_day_hours' => 4, 'full_day_hours' => 8, 'overtime_after_hours' => null,
             'miss_punch_action' => 'flag', 'weekly_off' => 'sat,sun', 'late_arrival_grace' => 0, 'early_departure_grace' => 0];
@@ -77,6 +85,10 @@ class Attendance
 
     public static function isHoliday(int $userId, string $date): ?string
     {
+        // Phase 2 #0005: legal entity / business unit / branch / location mapping (Holidays::forUser)
+        if (Holidays::ready()) {
+            return Holidays::forUser($userId, $date, $date)[$date] ?? null;
+        }
         $company = self::companyOf($userId);
         $branch = DB::table('employees')->where('user_id', $userId)->value('branch_id');
         $q = DB::table('holidays as h')->whereIn('h.created_by', DB::table('users')->where('id', $company)->orWhere('created_by', $company)->pluck('id'))
@@ -191,6 +203,7 @@ class Attendance
         if (self::isLocked($companyId, $date)) {
             return ['locked' => 1];
         }
+        EffectiveDating::applyDue($companyId); // a change effective today is in force before the day is processed
         $counts = [];
         $users = DB::table('users')->where('id', $companyId)->orWhere('created_by', $companyId)->pluck('id');
         $employees = DB::table('employees as e')->join('users as u', 'u.id', '=', 'e.user_id')->whereIn('e.created_by', $users)
@@ -198,7 +211,7 @@ class Attendance
             ->pluck('e.user_id');
         foreach ($employees as $uid) {
             $uid = (int) $uid;
-            $policy = self::policyFor($uid);
+            $policy = self::policyFor($uid, $date); // rules as of the processed day
             $rec = DB::table('attendance_records')->where('employee_id', $uid)->where('date', $date)->first();
             if (! $rec) {
                 $status = match (true) {
@@ -508,7 +521,7 @@ class Attendance
                 for ($d = strtotime($r->start_date); $d <= strtotime($r->end_date); $d += 86400) {
                     $date = date('Y-m-d', $d);
                     self::assertOpen((int) $e->ctx->companyId, $date);
-                    if (self::isWeeklyOff(self::policyFor((int) $r->employee_id), $date) || self::isHoliday((int) $r->employee_id, $date)) {
+                    if (self::isWeeklyOff(self::policyFor((int) $r->employee_id, $date), $date) || self::isHoliday((int) $r->employee_id, $date)) {
                         continue;
                     }
                     $rec = DB::table('attendance_records')->where('employee_id', $r->employee_id)->where('date', $date)->first();
@@ -550,7 +563,7 @@ class Attendance
                 if ($date > now()->toDateString() || $date < now()->subDays(30)->toDateString()) {
                     throw ValidationException::withMessages(['workedDate' => 'Comp off can be claimed for work done in the last 30 days.']);
                 }
-                if (! self::isWeeklyOff(self::policyFor($emp), $date) && ! self::isHoliday($emp, $date)) {
+                if (! self::isWeeklyOff(self::policyFor($emp, $date), $date) && ! self::isHoliday($emp, $date)) {
                     throw ValidationException::withMessages(['workedDate' => 'Comp off is only for work on a weekly off or a company holiday.']);
                 }
                 if (! DB::table('attendance_records')->where('employee_id', $emp)->where('date', $date)->whereNotNull('clock_in')->exists()) {

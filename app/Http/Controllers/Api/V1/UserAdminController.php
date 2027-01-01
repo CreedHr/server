@@ -207,6 +207,37 @@ class UserAdminController extends Controller
         return response()->json(['policy' => $after, 'summary' => PasswordPolicy::describe($companyId)]);
     }
 
+    // ------------------------------------------------------------------ feature switches (Phase 2)
+
+    /** GET /config/features — every feature group with its modules and why it is on / off. */
+    public function features(Request $request): JsonResponse
+    {
+        $companyId = $this->assertCompanyAdmin($this->ctx($request), 'manage-settings');
+        if (! \App\Api\Features::ready()) {
+            throw new HttpException(503, 'Feature switches are not installed yet. Run the database migrations.');
+        }
+
+        return response()->json(['groups' => \App\Api\Features::catalogue($companyId)]);
+    }
+
+    /** PUT /config/features {groupsOff: [keys], modulesOff: [keys]} — the company's own switches, applied at once. */
+    public function saveFeatures(Request $request): JsonResponse
+    {
+        $ctx = $this->ctx($request);
+        \App\Api\SupportAccess::deny($ctx, 'change the feature switches');
+        $companyId = $this->assertCompanyAdmin($ctx, 'manage-settings');
+        if (! \App\Api\Features::ready()) {
+            throw new HttpException(503, 'Feature switches are not installed yet. Run the database migrations.');
+        }
+        $data = $request->validate([
+            'groupsOff' => 'present|array', 'groupsOff.*' => 'string|max:60',
+            'modulesOff' => 'present|array', 'modulesOff.*' => 'string|max:60',
+        ]);
+        \App\Api\Features::save($companyId, $data['groupsOff'], $data['modulesOff'], $ctx->user);
+
+        return response()->json(['groups' => \App\Api\Features::catalogue($companyId), 'message' => 'Feature switches saved.']);
+    }
+
     // ------------------------------------------------------------------ audit trail
 
     public function auditLogs(Request $request): JsonResponse

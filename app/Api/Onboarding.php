@@ -46,6 +46,26 @@ class Onboarding
         ['Day-one welcome and team introduction', 'task', 'manager', 0, false, null],
     ];
 
+    /**
+     * Phase 2 row 143: checklist_items.category only allows these values (Postgres CHECK / MySQL ENUM),
+     * so the default checklist maps each task type onto one. Writing ucfirst($type) ("Offer", "Form" …)
+     * made the first offer release of every company fail with "One of the values is not allowed".
+     */
+    public const TASK_CATEGORY = [
+        'offer' => 'Documentation', 'form' => 'Documentation', 'document' => 'Documentation', 'acknowledgement' => 'HR',
+        'bgv' => 'HR', 'asset' => 'IT Setup', 'induction' => 'Training', 'task' => 'Other',
+    ];
+
+    public static function checklistCategory(string $type): string
+    {
+        $allowed = SchemaCache::enum('checklist_items', 'category');
+        if (! $allowed || in_array(ucfirst($type), $allowed, true)) {
+            return $allowed ? ucfirst($type) : (self::TASK_CATEGORY[$type] ?? 'Other');
+        }
+
+        return in_array(self::TASK_CATEGORY[$type] ?? 'Other', $allowed, true) ? (self::TASK_CATEGORY[$type] ?? 'Other') : (string) end($allowed);
+    }
+
     /** Portal form: section => [title, [key => [label, type, required, options]]] */
     public const FORM = [
         'personal' => ['Personal details', [
@@ -222,15 +242,22 @@ class Onboarding
                     return 'Offer approved';
                 }],
             'release' => ['label' => 'Release offer & start onboarding', 'icon' => 'log-in', 'tone' => 'primary', 'admin' => true, 'permission' => $perm,
-                'confirm' => 'Release the offer? The candidate receives a pre-boarding link to accept it and complete joining formalities.',
+                'confirm' => 'Release the offer? The candidate receives the offer letter and a pre-boarding link to accept it, fill in their details and upload documents.',
+                'fields' => [F::field('extra', 'Additional values for the offer letter (optional)', 'textarea', [
+                    'help' => 'Only needed when your offer template uses extra fields: one per line as name = value, e.g. probation_months = 6.'])],
                 'visible' => fn (array $r) => $r['status'] === 'Approved',
-                'handle' => fn (int $id, array $input, ModuleEngine $e) => self::releaseOffer($id, $e)],
+                'handle' => fn (int $id, array $input, ModuleEngine $e) => self::releaseOffer($id, $input, $e)],
+            // Phase 2 row 143: preview before release (DRAFT mark), the letter that was sent afterwards
+            'offerLetter' => ['label' => 'Offer letter', 'icon' => 'download', 'ability' => 'read',
+                'visible' => fn (array $r) => $r['status'] !== 'Rejected' || ! empty($r['releasedOn']),
+                'handle' => fn (int $id) => ['message' => 'Downloading the offer letter…', 'data' => ['download' => "/offers/{$id}/offer-letter",
+                    'fileName' => OfferLetter::fileName(DB::table('offers')->find($id))]]],
         ];
 
         return $defs;
     }
 
-    private static function releaseOffer(int $offerId, ModuleEngine $e): string
+    private static function releaseOffer(int $offerId, array $input, ModuleEngine $e): string
     {
         $offer = DB::table('offers')->find($offerId);
         $c = $offer->candidate_id ? DB::table('candidates')->find($offer->candidate_id) : null;
@@ -241,20 +268,28 @@ class Onboarding
         if (! $joining) {
             throw ValidationException::withMessages(['_' => 'Set the joining date on the offer first.']);
         }
-        $designationId = $offer->position
-            ? DB::table('designations')->whereIn('created_by', $e->ctx->companyUserIds)->whereRaw('lower(name) = lower(?)', [$offer->position])->value('id') : null;
+        $designation = $offer->position
+            ? DB::table('designations')->whereIn('created_by', $e->ctx->companyUserIds)->whereRaw('lower(name) = lower(?)', [$offer->position])->first(['id', 'department_id']) : null;
+        $designationId = $designation->id ?? null;
+        // Phase 2 row 143: the offer form has no department; the designation's department fills the
+        // onboarding (and so the department numbering series) instead of HR having to set it by hand
+        $departmentId = $offer->department_id ?: ($designation->department_id ?? null);
+        // the offer letter is rendered and checked first: a missing value stops the release
+        $extra = LetterRenderer::parseExtra($input['extra'] ?? null);
         $caseId = DB::table('onboarding_cases')->where('offer_id', $offerId)->whereNotIn('status', ['cancelled'])->value('id');
         if (! $caseId) {
             $caseId = self::createCase($e, [
                 'candidate_id' => $c->id, 'offer_id' => $offerId, 'first_name' => $c->first_name, 'last_name' => $c->last_name, 'email' => $c->email,
-                'phone' => $c->phone ?? null, 'department_id' => $offer->department_id, 'designation_id' => $designationId,
+                'phone' => $c->phone ?? null, 'department_id' => $departmentId, 'designation_id' => $designationId,
                 'joining_date' => substr((string) $joining, 0, 10), 'annual_ctc' => $offer->salary,
             ]);
         }
+        $letter = OfferLetter::issue(DB::table('offers')->find($offerId), (int) $e->ctx->companyId, $extra);
         DB::table('offers')->where('id', $offerId)->update(['status' => 'Released', 'released_at' => now(), 'updated_at' => now()]);
+        AuditLog::record('action', 'offers', $offerId, "Offer letter {$letter['number']} issued to {$c->email}", [], $e->ctx->user, $e->ctx->companyId);
         $link = self::invite($caseId, $e->ctx);
 
-        return "Offer released and pre-boarding link sent to {$c->email}: {$link}";
+        return "Offer released: offer letter {$letter['number']} and the pre-boarding link sent to {$c->email}: {$link}";
     }
 
     // ================================================================== templates
@@ -302,7 +337,7 @@ class Onboarding
             'is_default' => true, 'status' => 'active', 'created_by' => $ctx->companyId, 'created_at' => now(), 'updated_at' => now()]);
         foreach (self::DEFAULT_ITEMS as $i => [$title, $type, $owner, $day, $required, $docType]) {
             DB::table('checklist_items')->insert([
-                'checklist_id' => $id, 'task_name' => $title, 'description' => null, 'category' => ucfirst($type), 'assigned_to_role' => $owner,
+                'checklist_id' => $id, 'task_name' => $title, 'description' => null, 'category' => self::checklistCategory($type), 'assigned_to_role' => $owner,
                 'due_day' => $day, 'is_required' => $required, 'status' => 'active', 'task_type' => $type, 'sort_order' => $i + 1,
                 'document_type_id' => $docType ? DB::table('document_types')->where('created_by', $ctx->companyId)->where('name', $docType)->value('id') : null,
                 'created_by' => $ctx->companyId, 'created_at' => now(), 'updated_at' => now(),
@@ -530,10 +565,20 @@ class Onboarding
         ]);
         $link = self::portalUrl($token);
         $company = (string) DB::table('users')->where('id', $case->company_id)->value('name');
+        $offer = $case->offer_id ? DB::table('offers')->find($case->offer_id) : null;
+        $stored = $offer ? OfferLetter::stored($offer) : null;
         try {
-            Mail::raw("Dear {$case->first_name},\n\nWelcome to {$company}! Please complete your joining formalities before {$case->joining_date}:\n\n{$link}\n\n"
-                . "You can review and accept your offer, fill in your details and upload your documents there. The link is personal — do not share it.",
-                fn ($m) => $m->to($case->email)->subject("Your joining formalities at {$company}"));
+            $intro = $stored ? "Your offer letter is attached. " : '';
+            Mail::raw("Dear {$case->first_name},\n\nWelcome to {$company}! {$intro}Please complete your joining formalities before {$case->joining_date}:\n\n{$link}\n\n"
+                . ($offer ? "You can review and accept your offer, fill in your personal details and upload the required documents there. "
+                    : "There you fill in your personal details and upload the required documents. ")
+                . "After HR verifies them, your employee ID is created. The link is personal — do not share it.",
+                function ($m) use ($case, $company, $stored, $offer) {
+                    $m->to($case->email)->subject($stored ? "Your offer letter from {$company}" : "Your joining formalities at {$company}");
+                    if ($stored) {
+                        $m->attachData(\Illuminate\Support\Facades\Storage::disk($stored[0])->get($stored[1]), OfferLetter::fileName($offer), ['mime' => 'application/pdf']);
+                    }
+                });
         } catch (\Throwable $mailError) {
             report($mailError); // the link is still shown to HR, who can share it another way
         }
